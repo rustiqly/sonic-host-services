@@ -108,6 +108,11 @@ class ControlPlaneAclManager(logger.Logger):
             "dst_ports": ["22"],
             "multi_asic_ns_to_host_fwd":True
         },
+        "REDFISH": {
+            "ip_protocols": ["tcp"],
+            "dst_ports": ["443"],
+            "multi_asic_ns_to_host_fwd":False
+        },
         "EXTERNAL_CLIENT": {
             "ip_protocols": ["tcp"],
             "multi_asic_ns_to_host_fwd":False
@@ -120,12 +125,25 @@ class ControlPlaneAclManager(logger.Logger):
     }
     smartswitch_midplane_bridge_ip = "169.254.200.254"
 
+    # Restrict access to FRR daemon TCP ports on the loopback interface.
+    # FRR processes run as a dedicated user (UID 300); only that UID is
+    # permitted to connect to these ports over `lo`, everything else is
+    # dropped. iptables match order requires the ACCEPT (uid-owner) rule to
+    # be appended before the DROP for the same port.
+    FRR_USER_UID = 300
+    FRR_LOOPBACK_TCP_DROP_PORTS = [
+        2601,  # zebra VTY
+        2620,  # fpmsyncd <-> zebra
+    ]
+
     UPDATE_DELAY_SECS = 0.5
 
     DualToR = False
     bfdAllowed = False
     VxlanAllowed = False
     VxlanSrcIP = ""
+    RedfishAllowed = False
+    DhcpServerSyslogAllowed = False
     # a map from dpu name to port
     dashHaPortMap = {}
 
@@ -161,6 +179,10 @@ class ControlPlaneAclManager(logger.Logger):
         # Get all features that are present {feature_name : True/False}
         self.feature_present = {}
         self.update_feature_present()
+
+        feature_tb = self.config_db_map[DEFAULT_NAMESPACE].get_table(self.FEATURE_TABLE)
+        self.RedfishAllowed = feature_tb.get("redfish", {}).get("state") == "enabled"
+        self.DhcpServerSyslogAllowed = feature_tb.get("dhcp_server", {}).get("state") == "enabled"
 
         metadata = self.config_db_map[DEFAULT_NAMESPACE].get_table(self.DEVICE_METADATA_TABLE)
         if 'subtype' in metadata['localhost'] and metadata['localhost']['subtype'] == 'DualToR':
@@ -369,6 +391,25 @@ class ControlPlaneAclManager(logger.Logger):
 
         return allow_internal_chassis_midplane_traffic
 
+    def generate_allow_bmc_link_traffic(self):
+        bmc_data = device_info.get_bmc_data()
+        if not bmc_data:
+            return []
+
+        # bmc_if_addr is the switch-host end of the link and bmc_addr the BMC end.
+        if device_info.is_switch_host():
+            local_ip, peer_ip = bmc_data.get("bmc_if_addr"), bmc_data.get("bmc_addr")
+        elif device_info.is_switch_bmc():
+            local_ip, peer_ip = bmc_data.get("bmc_addr"), bmc_data.get("bmc_if_addr")
+        else:
+            return []
+
+        intf = bmc_data.get("bmc_if_name")
+        if not (intf and local_ip and peer_ip):
+            return []
+
+        return [['iptables', '-A', 'INPUT', '-i', intf, '-s', peer_ip, '-d', local_ip, '-j', 'ACCEPT']]
+
     def generate_allow_internal_docker_ip_traffic_commands(self, namespace):
         allow_internal_docker_ip_cmds = []
 
@@ -425,6 +466,28 @@ class ControlPlaneAclManager(logger.Logger):
                             self.log_warning("Unrecognized Loopback 1 IP {}".format(loopback1_addr))
 
         return drop_dulator_bgp_loopback1_cmds
+
+    def generate_frr_daemon_loopback_acl_commands(self, namespace):
+        """Restrict FRR daemon TCP ports on `lo` to FRR_USER_UID; emit ACCEPT
+        (uid-owner) before DROP per port. Applied in every managed namespace."""
+        cmds = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        uid = str(self.FRR_USER_UID)
+        for port in self.FRR_LOOPBACK_TCP_DROP_PORTS:
+            port_str = str(port)
+            cmds.append(prefix + [
+                'iptables', '-A', 'OUTPUT', '-o', 'lo',
+                '-p', 'tcp', '--dport', port_str,
+                '-m', 'owner', '--uid-owner', uid,
+                '-j', 'ACCEPT',
+            ])
+            cmds.append(prefix + [
+                'iptables', '-A', 'OUTPUT', '-o', 'lo',
+                '-p', 'tcp', '--dport', port_str,
+                '-j', 'DROP',
+            ])
+
+        return cmds
 
     def generate_fwd_traffic_from_host_to_soc(self, namespace, config_db_connector):
 
@@ -659,6 +722,10 @@ class ControlPlaneAclManager(logger.Logger):
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-s', '127.0.0.1', '-i', 'lo', '-j', 'ACCEPT'])
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-s', '::1', '-i', 'lo', '-j', 'ACCEPT'])
 
+        # dhcp_server docker0 syslog (RELP tcp/2514) exception; host namespace / IPv4 only
+        if namespace == DEFAULT_NAMESPACE and self.DhcpServerSyslogAllowed:
+            iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-i', 'docker0', '-p', 'tcp', '--dport', '2514', '-j', 'ACCEPT', '-m', 'comment', '--comment', 'dhcp_server_syslog'])
+
 
         if self.bfdAllowed:
             iptables_cmds += self.get_bfd_iptable_commands(namespace)
@@ -676,6 +743,10 @@ class ControlPlaneAclManager(logger.Logger):
 
         # Add iptables commands to allow internal chasiss midplane traffic
         iptables_cmds += self.generate_allow_internal_chasis_midplane_traffic(namespace, config_db_connector)
+
+        # Add iptables commands to allow internal BMC link traffic
+        if not namespace:
+            iptables_cmds += self.generate_allow_bmc_link_traffic()
 
         # Add iptables/ip6tables commands to allow all incoming packets from established
         # connections or new connections which are related to established connections
@@ -724,6 +795,18 @@ class ControlPlaneAclManager(logger.Logger):
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-t', 'raw', '-A', 'PREROUTING', '-p', 'ipv6-icmp', '-j', 'NOTRACK'])
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-t', 'raw', '-A', 'OUTPUT', '-p', 'ipv6-icmp', '-j', 'NOTRACK'])
 
+        for k, v in self.ACL_SERVICES.items():
+            if namespace != DEFAULT_NAMESPACE and v["multi_asic_ns_to_host_fwd"]:
+                for ip_protocol in v["ip_protocols"]:
+                    for dst_port in v["dst_ports"]:
+                        iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] +
+                                             ['ip6tables', '-A', 'FORWARD', '-p', str(ip_protocol), '-s', self.namespace_mgmt_ipv6, '--sport', dst_port, '-j', 'ACCEPT'])
+                        iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] +
+                                             ['iptables', '-A', 'FORWARD', '-p', str(ip_protocol), '-s', self.namespace_mgmt_ip, '--sport', dst_port, '-j', 'ACCEPT'])
+
+        # Restrict FRR daemon loopback TCP ports to the FRR user only
+        iptables_cmds += self.generate_frr_daemon_loopback_acl_commands(namespace)
+
         # Get current ACL tables and rules from Config DB
 
         self._tables_db_info = config_db_connector.get_table(self.ACL_TABLE)
@@ -733,6 +816,9 @@ class ControlPlaneAclManager(logger.Logger):
 
         # Walk the ACL tables
         for (table_name, table_data) in self._tables_db_info.items():
+            # Ignore empty ACL tables
+            if not table_data:
+                continue
 
             table_ip_version = None
 
@@ -746,6 +832,11 @@ class ControlPlaneAclManager(logger.Logger):
                 if acl_service not in self.ACL_SERVICES:
                     self.log_warning("Ignoring control plane ACL '{}' with unrecognized service '{}'"
                                      .format(table_name, acl_service))
+                    continue
+
+                if acl_service == "REDFISH" and not self.RedfishAllowed:
+                    self.log_warning("Ignoring control plane ACL '{}': REDFISH service is not enabled on this platform"
+                                     .format(table_name))
                     continue
 
                 self.log_info("Translating ACL rules for control plane ACL '{}' (service: '{}')"
@@ -831,7 +922,10 @@ class ControlPlaneAclManager(logger.Logger):
                         for dst_port in dst_ports:
                             rule_cmd = ["ip6tables"] if table_ip_version == 6 else ["iptables"]
 
-                            rule_cmd += ["-A", "INPUT"]
+                            if namespace != DEFAULT_NAMESPACE and self.ACL_SERVICES[acl_service]["multi_asic_ns_to_host_fwd"]:
+                                rule_cmd += ["-A", "FORWARD"]
+                            else:
+                                rule_cmd += ["-A", "INPUT"]
                             if ip_protocol != "any":
                                 rule_cmd += ["-p", str(ip_protocol)]
 
@@ -895,6 +989,9 @@ class ControlPlaneAclManager(logger.Logger):
         if num_ctrl_plane_acl_rules > 0:
             iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-j', 'DROP'])
             iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-j', 'DROP'])
+            if namespace != DEFAULT_NAMESPACE:
+                iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'FORWARD', '-j', 'DROP'])
+                iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'FORWARD', '-j', 'DROP'])
 
         return iptables_cmds, service_to_source_ip_map
 
@@ -1054,6 +1151,37 @@ class ControlPlaneAclManager(logger.Logger):
         self.VxlanSrcIP = ""
         return True
 
+    def allow_redfish(self):
+        self.RedfishAllowed = True
+        self.log_info("Enabled REDFISH control plane ACL handling")
+
+    def block_redfish(self):
+        self.RedfishAllowed = False
+        self.log_info("Disabled REDFISH control plane ACL handling")
+
+    def handle_feature_state_events(self, subscribe_feature_table, namespace, ctrl_plane_acl_notification):
+        """Drain FEATURE-table events and toggle redfish / dhcp_server INPUT handling."""
+        while True:
+            key, op, fvs = subscribe_feature_table.pop()
+            if not key:
+                break
+            new_state = (op == 'SET' and dict(fvs).get("state") == "enabled")
+            if key == "redfish":
+                if new_state == self.RedfishAllowed:
+                    continue
+                if new_state:
+                    self.allow_redfish()
+                else:
+                    self.block_redfish()
+                ctrl_plane_acl_notification.add(namespace)
+            elif key == "dhcp_server":
+                if new_state == self.DhcpServerSyslogAllowed:
+                    continue
+                self.DhcpServerSyslogAllowed = new_state
+                self.log_info("{} dhcp_server docker0 syslog control plane ACL handling"
+                              .format("Enabled" if new_state else "Disabled"))
+                ctrl_plane_acl_notification.add(namespace)
+
     def remove_dash_ha_rules(self, namespace, port):
         iptables_cmds = []
         # Remove iptables/ip6tables commands that allow DASH-HA packets
@@ -1159,6 +1287,9 @@ class ControlPlaneAclManager(logger.Logger):
 
         subscribe_dpu_table = swsscommon.SubscriberStateTable(config_db_connector, self.DPU_TABLE)
         sel.addSelectable(subscribe_dpu_table)
+
+        subscribe_feature_table = swsscommon.SubscriberStateTable(config_db_connector, self.FEATURE_TABLE)
+        sel.addSelectable(subscribe_feature_table)
         # Map of Namespace <--> susbcriber table's object
         config_db_subscriber_table_map = {}
 
@@ -1245,6 +1376,8 @@ class ControlPlaneAclManager(logger.Logger):
                         self.update_dhcp_acl(key, op, dict(fvs), mark)
                 continue
 
+            ctrl_plane_acl_notification = set()
+
             if db_id == config_db_id:
                 while True:
                     key, op, fvs = subscribe_vxlan_table.pop()
@@ -1262,7 +1395,7 @@ class ControlPlaneAclManager(logger.Logger):
                     if "dash-ha" in self.feature_present:
                         self.update_dash_ha_rules(namespace, key, op, fvs)
 
-            ctrl_plane_acl_notification = set()
+                self.handle_feature_state_events(subscribe_feature_table, namespace, ctrl_plane_acl_notification)
 
             # Pop data of both Subscriber Table object of namespace that got config db acl table event
             for table in config_db_subscriber_table_map[namespace]:

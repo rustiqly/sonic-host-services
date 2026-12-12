@@ -11,11 +11,12 @@ import json
 import time
 import subprocess
 import os
-import redis
 import threading
 import sonic_py_common.daemon_base as daemon_base
-from sonic_py_common import syslogger
+from sonic_platform_base.module_base import ModuleBase
+from sonic_py_common import syslogger, device_info
 from swsscommon import swsscommon
+from utilities_common.chassis import is_dpu
 
 REBOOT_RPC_TIMEOUT_SEC = 60  # gNOI System.Reboot call timeout
 STATUS_POLL_TIMEOUT_SEC = 60  # overall time - polling RebootStatus
@@ -23,9 +24,8 @@ STATUS_POLL_INTERVAL_SEC = 1  # delay between reboot status polls
 HALT_IN_PROGRESS_POLL_INTERVAL_SEC = 5  # delay between halt_in_progress checks
 STATUS_RPC_TIMEOUT_SEC = 10  # per RebootStatus RPC timeout
 REBOOT_METHOD_HALT = 3  # gNOI System.Reboot method: HALT
-STATE_DB_INDEX = 6
 CONFIG_DB_INDEX = 4
-DEFAULT_GNMI_PORT = "8080"  # Default GNMI port for DPU
+COMMON_GNMI_PORTS = ("8080", "50052")
 
 SYSLOG_IDENTIFIER = "gnoi-shutdown-daemon"
 logger = syslogger.SysLogger(SYSLOG_IDENTIFIER)
@@ -88,9 +88,10 @@ def get_dpu_ip(config_db, dpu_name: str) -> str:
     return None
 
 
-def get_dpu_gnmi_port(config_db, dpu_name: str) -> str:
-    """Retrieve GNMI port from CONFIG_DB DPU table, default to 8080."""
+def get_dpu_gnmi_ports(config_db, dpu_name: str):
+    """Return configured and common DPU gNMI ports in preference order."""
     dpu_name_lower = dpu_name.lower()
+    configured_port = None
 
     try:
         for k in [dpu_name_lower, dpu_name.upper(), dpu_name]:
@@ -99,12 +100,16 @@ def get_dpu_gnmi_port(config_db, dpu_name: str) -> str:
             if gnmi_port:
                 if isinstance(gnmi_port, bytes):
                     gnmi_port = gnmi_port.decode('utf-8')
-                return str(gnmi_port)
+                configured_port = str(gnmi_port)
+                break
     except (AttributeError, KeyError, TypeError) as e:
-        logger.log_warning(f"{dpu_name}: Error getting gNMI port, using default: {e}")
+        logger.log_warning(f"{dpu_name}: Error getting configured gNMI port: {e}")
 
-    logger.log_info(f"{dpu_name}: gNMI port not found, using default {DEFAULT_GNMI_PORT}")
-    return DEFAULT_GNMI_PORT
+    ports = []
+    for port in (configured_port, *COMMON_GNMI_PORTS):
+        if port and port not in ports:
+            ports.append(port)
+    return ports
 
 # ###############
 # gNOI Reboot Handler
@@ -119,28 +124,88 @@ class GnoiRebootHandler:
         self._config_db = config_db
         self._chassis = chassis
 
-    def _handle_transition(self, dpu_name: str, transition_type: str) -> bool:
+    def _should_skip_gnoi_shutdown(self, dpu_name: str):
+        """
+        Check whether the DPU is already offline / powered-down.
+
+        Returns:
+            True  - DPU is known to be offline/powered-down; skip gNOI shutdown.
+            False - DPU is known to be in another state; proceed with gNOI shutdown.
+            None  - Cannot determine status; caller should proceed with gNOI shutdown.
+        """
+        module_index = self._chassis.get_module_index(dpu_name)
+        if module_index < 0:
+            return None
+
+        module = self._chassis.get_module(module_index)
+        if module is None:
+            return None
+
+        oper_status = module.get_oper_status()
+        return oper_status in (
+            ModuleBase.MODULE_STATUS_OFFLINE,
+            ModuleBase.MODULE_STATUS_POWERED_DOWN,
+        )
+
+    def _handle_transition(self, dpu_name: str,
+                           config_db=None, state_db=None) -> bool:
         """
         Handle a shutdown or reboot transition for a DPU module.
         Returns True if the operation completed successfully, False otherwise.
+
+        config_db/state_db are per-thread DB connections; fall back to the
+        shared connections for direct/unit-test callers.
         """
+        config_db = config_db if config_db is not None else self._config_db
+        state_db = state_db if state_db is not None else self._db
+
         logger.log_notice(f"{dpu_name}: Starting gNOI shutdown sequence")
 
+        # Check if DPU is already powered off / offline before attempting gNOI shutdown.
+        # This avoids error logs when config reload or reboot is issued while DPUs are
+        # already in the down state (e.g. admin_status was previously set to "down").
+        try:
+            skip = self._should_skip_gnoi_shutdown(dpu_name)
+        except Exception as e:
+            logger.log_warning(
+                f"{dpu_name}: Could not determine operational status ({e}), "
+                "proceeding with gNOI shutdown"
+            )
+            skip = False
+
+        if skip:
+            logger.log_notice(
+                f"{dpu_name}: DPU is already offline/powered-down, "
+                "skipping gNOI shutdown sequence"
+            )
+            cleared = self._clear_halt_flag(dpu_name)
+            if not cleared:
+                logger.log_warning(
+                    f"{dpu_name}: Failed to clear halt flag while skipping gNOI shutdown"
+                )
+            return cleared
+
         # Wait for platform PCI detach completion
-        if not self._wait_for_gnoi_halt_in_progress(dpu_name):
+        if not self._wait_for_gnoi_halt_in_progress(dpu_name, state_db):
             logger.log_warning(f"{dpu_name}: Timeout waiting for PCI detach, proceeding anyway")
 
         # Get DPU configuration
         dpu_ip = None
         try:
-            dpu_ip = get_dpu_ip(self._config_db, dpu_name)
-            port = get_dpu_gnmi_port(self._config_db, dpu_name)
+            dpu_ip = get_dpu_ip(config_db, dpu_name)
+            ports = get_dpu_gnmi_ports(config_db, dpu_name)
             if not dpu_ip:
                 logger.log_error(f"{dpu_name}: IP not found in DHCP_SERVER_IPV4_PORT table (key: bridge-midplane|{dpu_name.lower()}), cannot proceed")
                 self._clear_halt_flag(dpu_name)
                 return False
         except Exception as e:
             logger.log_error(f"{dpu_name}: Failed to get configuration: {e}")
+            self._clear_halt_flag(dpu_name)
+            return False
+
+        port = self._find_working_port(dpu_name, dpu_ip, ports)
+        if port is None:
+            logger.log_error(f"{dpu_name}: No reachable gNMI port found")
             self._clear_halt_flag(dpu_name)
             return False
 
@@ -159,16 +224,17 @@ class GnoiRebootHandler:
 
         return reboot_successful
 
-    def _wait_for_gnoi_halt_in_progress(self, dpu_name: str) -> bool:
+    def _wait_for_gnoi_halt_in_progress(self, dpu_name: str, state_db=None) -> bool:
         """
         Poll for gnoi_halt_in_progress flag in STATE_DB CHASSIS_MODULE_TABLE.
         This flag is set by the platform after completing PCI detach.
         """
+        state_db = state_db if state_db is not None else self._db
         deadline = time.monotonic() + _get_halt_timeout()
 
         while time.monotonic() < deadline:
             try:
-                table = swsscommon.Table(self._db, "CHASSIS_MODULE_TABLE")
+                table = swsscommon.Table(state_db, "CHASSIS_MODULE_TABLE")
                 (status, fvs) = table.get(dpu_name)
 
                 if status:
@@ -186,19 +252,39 @@ class GnoiRebootHandler:
 
         return False
 
+    def _find_working_port(self, dpu_name: str, dpu_ip: str, ports):
+        """Return the first port that responds to System.Time.
+
+        Each probe can block for STATUS_RPC_TIMEOUT_SEC, so probing two
+        unreachable ports can add up to 20 seconds to graceful shutdown.
+        """
+        for port in ports:
+            probe_cmd = [
+                "docker", "exec", "gnmi", "gnoi_client",
+                f"-target={dpu_ip}:{port}",
+                "-logtostderr", "-insecure",
+                "-module", "System",
+                "-rpc", "Time",
+            ]
+            rc, out, err = execute_command(probe_cmd, timeout_sec=STATUS_RPC_TIMEOUT_SEC)
+            if rc == 0:
+                return port
+            logger.log_warning(f"{dpu_name}: gNMI probe failed (rc={rc}, target={dpu_ip}:{port}): {err}")
+        return None
+
     def _send_reboot_command(self, dpu_name: str, dpu_ip: str, port: str) -> bool:
-        """Send gNOI Reboot HALT command to the DPU."""
+        """Send one gNOI Reboot HALT command to the selected DPU port."""
         reboot_cmd = [
             "docker", "exec", "gnmi", "gnoi_client",
             f"-target={dpu_ip}:{port}",
-            "-logtostderr", "-notls",
+            "-logtostderr", "-insecure",
             "-module", "System",
             "-rpc", "Reboot",
             "-jsonin", json.dumps({"method": REBOOT_METHOD_HALT, "message": "Triggered by SmartSwitch graceful shutdown"})
         ]
-        rc, out, err = execute_command(reboot_cmd, timeout_sec=REBOOT_RPC_TIMEOUT_SEC, suppress_stderr=True)
+        rc, out, err = execute_command(reboot_cmd, timeout_sec=REBOOT_RPC_TIMEOUT_SEC)
         if rc != 0:
-            logger.log_error(f"{dpu_name}: Reboot command failed")
+            logger.log_error(f"{dpu_name}: Reboot command failed (rc={rc}, target={dpu_ip}:{port}): {err}")
             return False
         return True
 
@@ -208,7 +294,7 @@ class GnoiRebootHandler:
         status_cmd = [
             "docker", "exec", "gnmi", "gnoi_client",
             f"-target={dpu_ip}:{port}",
-            "-logtostderr", "-notls",
+            "-logtostderr", "-insecure",
             "-module", "System",
             "-rpc", "RebootStatus"
         ]
@@ -228,12 +314,12 @@ class GnoiRebootHandler:
             if module_index < 0:
                 logger.log_error(f"{dpu_name}: Unable to get module index from chassis")
                 return False
-            
+
             module = self._chassis.get_module(module_index)
             if module is None:
                 logger.log_error(f"{dpu_name}: Module at index {module_index} not found in chassis")
                 return False
-            
+
             module.clear_module_gnoi_halt_in_progress()
             logger.log_info(f"{dpu_name}: Successfully cleared halt_in_progress flag (module index: {module_index})")
             return True
@@ -247,11 +333,11 @@ class GnoiRebootHandler:
 
 def main():
     # Connect for STATE_DB (for gnoi_halt_in_progress flag) and CONFIG_DB
-    state_db = daemon_base.db_connect("STATE_DB")
-    config_db = daemon_base.db_connect("CONFIG_DB")
+    state_db = daemon_base.db_connect("STATE_DB", use_tcp=False, authenticate=True)
+    config_db = daemon_base.db_connect("CONFIG_DB", use_tcp=False)
 
     # Also connect ConfigDBConnector for pubsub support (has get_redis_client method)
-    config_db_connector = swsscommon.ConfigDBConnector()
+    config_db_connector = swsscommon.ConfigDBConnector(use_unix_socket_path=True)
     config_db_connector.connect(wait_for_init=False)
 
     # Get chassis instance for accessing ModuleBase APIs
@@ -331,7 +417,15 @@ def main():
                     # Wrapper to clean up after transition
                     def handle_and_cleanup(dpu):
                         try:
-                            reboot_handler._handle_transition(dpu, "shutdown")
+                            # Per-thread DB connections: a redis connection is a
+                            # single non-thread-safe socket, so sharing one lets
+                            # concurrent DPU reads cross their IP/port values.
+                            thread_config_db = daemon_base.db_connect("CONFIG_DB", use_tcp=False)
+                            thread_state_db = daemon_base.db_connect("STATE_DB", use_tcp=False, authenticate=True)
+                            reboot_handler._handle_transition(
+                                dpu,
+                                config_db=thread_config_db,
+                                state_db=thread_state_db)
                             logger.log_info(f"{dpu}: Transition thread completed successfully")
                         except Exception as e:
                             logger.log_error(f"{dpu}: Transition thread failed with exception: {e}")

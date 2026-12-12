@@ -1,0 +1,1895 @@
+#!/usr/bin/env python3
+"""
+Console Monitor Service
+
+Unified Console Monitor service with four modes:
+- pty-bridge: PTY Bridge service that creates a PTY pair using socat
+- dce: DCE service that manages pty-bridge and proxy processes via systemctl
+- proxy: Proxy service for a single serial port (runs as independent process)
+- dte: DTE service that sends heartbeat frames
+
+Usage:
+    console-monitor pty-bridge <link_id>  # Start PTY bridge for a specific port
+    console-monitor dce                   # Start DCE service
+    console-monitor proxy <link_id>       # Start proxy for a specific port
+    console-monitor dte [tty] [baud]      # Start DTE service
+"""
+
+import glob
+import os
+import re
+import sys
+import time
+import fcntl
+import termios
+import tty
+import signal
+import argparse
+import logging
+import threading
+import subprocess
+import select
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import Optional, Callable, Dict, Set, Tuple
+
+from swsscommon.swsscommon import (
+    DBConnector,
+    Table,
+    ConfigDBConnector,
+)
+from host_modules.console_mirror import MirrorControlServer, MirrorManager
+
+# ============================================================
+# Logging Configuration
+# ============================================================
+
+# Log level mapping
+LOG_LEVEL_MAP = {
+    'debug': logging.DEBUG,
+    'info': logging.INFO,
+    'warning': logging.WARNING,
+    'error': logging.ERROR,
+    'critical': logging.CRITICAL,
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+log = logging.getLogger("console-monitor")
+
+
+def set_log_level(level_str: str) -> None:
+    """Set logging level from string"""
+    level = LOG_LEVEL_MAP.get(level_str.lower(), logging.INFO)
+    logging.getLogger().setLevel(level)
+    log.setLevel(level)
+    log.info(f"Log level set to {level_str.upper()}")
+
+
+# ============================================================
+# Global Constants
+# ============================================================
+
+# Timeout configuration
+HEARTBEAT_INTERVAL = 5.0      # DTE heartbeat send interval (seconds)
+HEARTBEAT_TIMEOUT = 15.0      # DCE heartbeat timeout (seconds)
+RETRY_INTERVAL = 3.0          # Retry interval for waiting phases (seconds)
+ERROR_LOG_INTERVAL = 60.0     # Retry intervl to open log file/report logging error (seconds)
+
+# Baud rate mapping
+BAUD_MAP = {
+    1200: termios.B1200,
+    2400: termios.B2400,
+    4800: termios.B4800,
+    9600: termios.B9600,
+    19200: termios.B19200,
+    38400: termios.B38400,
+    57600: termios.B57600,
+    115200: termios.B115200,
+}
+
+# Redis table names
+CONSOLE_PORT_TABLE = "CONSOLE_PORT"
+CONSOLE_SWITCH_TABLE = "CONSOLE_SWITCH"
+
+# STATE_DB logging runtime fields. logging_status distinguishes "never
+# requested" (disabled) from "requested but the log file could not be opened"
+# (failed). logging_error is present only while status is failed.
+LOGGING_STATUS_KEY = "logging_status"
+LOGGING_ERROR_KEY = "logging_error"
+LOGGING_STATUS_DISABLED = "disabled"
+LOGGING_STATUS_ACTIVE = "active"
+LOGGING_STATUS_FAILED = "failed"
+
+# Default baud rate
+DEFAULT_BAUD = 9600
+
+# Console logrotate defaults
+LOGROTATE_DIR = "/etc/logrotate.d"
+LOGROTATE_CONF_PREFIX = "console-monitor-logging-"
+DEFAULT_LOG_FILE_TEMPLATE = "/var/log/console-{}.log"
+# NOTE: Keep these defaults aligned with src/sonic-utilities/config/console.py
+# (DEFAULT_LOGROTATE_SIZE / DEFAULT_LOGROTATE_COUNT).
+DEFAULT_LOGROTATE_SIZE = "10M"
+DEFAULT_LOGROTATE_COUNT = 10
+# Same pattern as sonic-utilities config/console.py LOGROTATE_SIZE_PATTERN.
+LOGROTATE_SIZE_PATTERN = re.compile(r'^[0-9]+[kKMG]?$')
+
+# Kernel command line path
+PROC_CMDLINE = "/proc/cmdline"
+
+# PTY symlink suffixes
+PTY_SYMLINK_SUFFIX_PTS = "-PTS"  # For user applications (picocom)
+PTY_SYMLINK_SUFFIX_PTM = "-PTM"  # For SerialProxy
+
+# Exit codes
+EXIT_SUCCESS = 0
+EXIT_SERVICE_START_FAILED = 1
+EXIT_SERIAL_CONFIG_ERROR = 2
+EXIT_INVALID_MODE = 3
+
+# Systemd service template names
+PROXY_SERVICE_TEMPLATE = "console-monitor-proxy@{}.service"
+PTY_BRIDGE_SERVICE_TEMPLATE = "console-monitor-pty-bridge@{}.service"
+
+# Default udev prefix (used when udevprefix.conf is not available)
+DEFAULT_UDEV_PREFIX = "ttyUSB"
+
+
+# ============================================================
+# Frame Protocol Constants and Classes
+# ============================================================
+
+class SpecialChar(IntEnum):
+    """Special character definitions"""
+    SOF = 0x05  # Start of Frame
+    EOF = 0x00  # End of Frame
+    DLE = 0x10  # Data Link Escape
+
+
+# Set of escapable characters
+ESCAPABLE_CHARS = frozenset({SpecialChar.SOF, SpecialChar.EOF, SpecialChar.DLE})
+
+
+class FrameType(IntEnum):
+    """Frame type definitions"""
+    HEARTBEAT = 0x01
+
+
+# Protocol version
+PROTOCOL_VERSION = 0x01
+
+# SOF/EOF length
+SOF_LEN = 3
+EOF_LEN = 3
+
+# Buffer size limit
+MAX_FRAME_BUFFER_SIZE = 64
+
+# SOF/EOF sequences
+SOF_SEQUENCE = bytes([SpecialChar.SOF] * SOF_LEN)
+EOF_SEQUENCE = bytes([SpecialChar.EOF] * EOF_LEN)
+
+
+def log_error_throttled(
+    last_time: float,
+    count: int,
+    message: str,
+    interval: float = ERROR_LOG_INTERVAL,
+) -> Tuple[float, int]:
+    """Log *message* at most once per *interval*.
+
+    Returns the updated (last_log_time, pending_count). Callers keep that
+    state so a tight I/O loop cannot flood syslog.
+    """
+    now = time.monotonic()
+    count += 1
+    if now - last_time < interval:
+        return last_time, count
+    if count > 1 and last_time > 0.0:
+        message = f"{message} ({count} occurrences)"
+    log.error(message)
+    return now, 0
+
+
+def log_binary_data(data: bytes, direction: str) -> None:
+    """
+    Output data in binary and readable form to terminal
+
+    Args:
+        data: Byte data to output
+        direction: Data flow direction (e.g., "Serial→PTY", "PTY→Serial")
+    """
+    hex_str = data.hex(' ', 1)
+    readable = ''.join(chr(b) if 32 <= b < 127 else f"<0x{b:02x}>" for b in data)
+    log.debug(f"[{direction}] ({len(data)} bytes):\n  HEX: {hex_str}\n  ASCII: {readable}\n")
+
+
+def crc16_modbus(data: bytes) -> int:
+    """CRC-16/MODBUS algorithm"""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x0001:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc
+
+
+def escape_data(data: bytes) -> bytes:
+    """Escape data"""
+    result = bytearray()
+    for byte in data:
+        if byte in ESCAPABLE_CHARS:
+            result.append(SpecialChar.DLE)
+        result.append(byte)
+    return bytes(result)
+
+
+def unescape_data(data: bytes) -> bytes:
+    """Unescape data"""
+    result = bytearray()
+    i = 0
+    while i < len(data):
+        if data[i] == SpecialChar.DLE and i + 1 < len(data) and data[i + 1] in ESCAPABLE_CHARS:
+            result.append(data[i + 1])
+            i += 2
+        else:
+            result.append(data[i])
+            i += 1
+    return bytes(result)
+
+
+@dataclass
+class Frame:
+    """Frame data structure"""
+    version: int = PROTOCOL_VERSION
+    seq: int = 0
+    flag: int = 0x00
+    frame_type: int = FrameType.HEARTBEAT
+    payload: bytes = b""
+
+    def build(self) -> bytes:
+        """Build complete frame binary sequence"""
+        content = bytes([
+            self.version,
+            self.seq & 0xFF,
+            self.flag,
+            self.frame_type,
+            len(self.payload),
+        ]) + self.payload
+
+        crc = crc16_modbus(content)
+        crc_bytes = bytes([crc >> 8, crc & 0xFF])
+
+        content_with_crc = content + crc_bytes
+        escaped_content = escape_data(content_with_crc)
+
+        return SOF_SEQUENCE + escaped_content + EOF_SEQUENCE
+
+    @classmethod
+    def parse(cls, buffer: bytes) -> Optional['Frame']:
+        """Parse frame from buffer"""
+        unescaped = unescape_data(buffer)
+
+        if len(unescaped) < 7:
+            return None
+
+        content = unescaped[:-2]
+        crc_bytes = unescaped[-2:]
+
+        expected_crc = crc16_modbus(content)
+        received_crc = (crc_bytes[0] << 8) | crc_bytes[1]
+
+        if expected_crc != received_crc:
+            return None
+
+        if len(content) < 5:
+            return None
+
+        version = content[0]
+        seq = content[1]
+        flag = content[2]
+        frame_type = content[3]
+        length = content[4]
+        payload = content[5:5 + length] if length > 0 else b""
+
+        return cls(
+            version=version,
+            seq=seq,
+            flag=flag,
+            frame_type=frame_type,
+            payload=payload,
+        )
+
+    @classmethod
+    def create_heartbeat(cls, seq: int = 0) -> 'Frame':
+        """Create heartbeat frame"""
+        return cls(
+            version=PROTOCOL_VERSION,
+            seq=seq,
+            flag=0x00,
+            frame_type=FrameType.HEARTBEAT,
+            payload=b"",
+        )
+
+    def is_heartbeat(self) -> bool:
+        """Check if this is a heartbeat frame"""
+        return self.frame_type == FrameType.HEARTBEAT
+
+
+# Callback function types
+FrameCallback = Callable[[Frame], None]
+UserDataCallback = Callable[[bytes], None]
+
+
+class FrameFilter:
+    """Frame filter: identifies frames and user data from byte stream"""
+
+    def __init__(
+        self,
+        on_frame: Optional[FrameCallback] = None,
+        on_user_data: Optional[UserDataCallback] = None,
+    ):
+        self._on_frame = on_frame
+        self._on_user_data = on_user_data
+        self._buffer = bytearray()
+        self._escape_next = False
+        self._in_frame = False
+
+    def process(self, data: bytes) -> None:
+        """Process input byte stream"""
+        log_binary_data(data, "Received")
+
+        for byte in data:
+            if self._escape_next:
+                self._buffer.append(byte)
+                self._escape_next = False
+                if len(self._buffer) >= MAX_FRAME_BUFFER_SIZE:
+                    self._flush_buffer()
+
+            elif byte == SpecialChar.DLE:
+                self._buffer.append(byte)
+                if self.in_frame:
+                    self._escape_next = True
+                if len(self._buffer) >= MAX_FRAME_BUFFER_SIZE:
+                    self._flush_buffer()
+
+            elif byte == SpecialChar.SOF:
+                if not self._in_frame:
+                    self._flush_as_user_data()
+                else:
+                    self._discard_buffer()
+                self._in_frame = True
+
+            elif byte == SpecialChar.EOF:
+                self._try_parse_frame()
+                self._in_frame = False
+
+            else:
+                self._buffer.append(byte)
+                if len(self._buffer) >= MAX_FRAME_BUFFER_SIZE:
+                    self._flush_buffer()
+
+    def on_timeout(self) -> None:
+        """Timeout callback"""
+        if not self._in_frame:
+            self._flush_as_user_data()
+        else:
+            self._discard_buffer()
+        self._in_frame = False
+
+    def flush(self) -> bytes:
+        """Flush buffer and return remaining data"""
+        result = bytes(self._buffer)
+        self._buffer.clear()
+        self._escape_next = False
+        self._in_frame = False
+        return result
+
+    def has_pending_data(self) -> bool:
+        """Check if there is pending data"""
+        return len(self._buffer) > 0
+
+    @property
+    def in_frame(self) -> bool:
+        """Check if currently inside a frame"""
+        return self._in_frame
+
+    def _flush_as_user_data(self) -> None:
+        """Send buffer as user data"""
+        if self._buffer and self._on_user_data:
+            log_binary_data(self._buffer, 'User Data')
+            self._on_user_data(bytes(self._buffer))
+        self._buffer.clear()
+        self._escape_next = False
+
+    def _discard_buffer(self) -> None:
+        """Discard buffer"""
+        self._buffer.clear()
+        self._escape_next = False
+
+    def _flush_buffer(self) -> None:
+        """Handle buffer overflow based on whether inside a frame"""
+        if not self._in_frame:
+            self._flush_as_user_data()
+        else:
+            self._discard_buffer()
+        self._in_frame = False
+
+    def _try_parse_frame(self) -> None:
+        """Try to parse buffer as frame"""
+        if not self._buffer:
+            self._escape_next = False
+            return
+
+        log_binary_data(self._buffer, 'Frame Data')
+
+        frame = Frame.parse(bytes(self._buffer))
+        self._buffer.clear()
+        self._escape_next = False
+
+        if frame is not None and self._on_frame:
+            self._on_frame(frame)
+
+
+# ============================================================
+# Utility Functions
+# ============================================================
+
+def get_udev_prefix() -> str:
+    """
+    Read udev prefix from udevprefix.conf
+
+    Returns:
+        Prefix string (e.g., "C0-") or DEFAULT_UDEV_PREFIX if not available
+    """
+    try:
+        from sonic_py_common import device_info
+        platform_path, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
+        config_file = os.path.join(platform_path, "udevprefix.conf")
+
+        if os.path.exists(config_file):
+            with open(config_file, 'r') as f:
+                prefix = f.readline().rstrip()
+                if prefix:
+                    log.info(f"Udev prefix loaded from config: {prefix}")
+                    return prefix
+    except Exception as e:
+        log.warning(f"Failed to read udevprefix.conf: {e}")
+
+    log.info(f"Using default udev prefix: {DEFAULT_UDEV_PREFIX}")
+    return DEFAULT_UDEV_PREFIX
+
+
+def set_nonblocking(fd: int) -> None:
+    """Set file descriptor to non-blocking mode"""
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+
+def configure_serial(fd: int, baud: int) -> None:
+    """Configure serial port parameters"""
+    attrs = termios.tcgetattr(fd)
+    attrs[0] &= ~(termios.IGNBRK | termios.BRKINT | termios.PARMRK |
+                  termios.ISTRIP | termios.INLCR | termios.IGNCR |
+                  termios.ICRNL | termios.IXON)
+    attrs[1] &= ~termios.OPOST
+    attrs[2] &= ~(termios.CSIZE | termios.PARENB)
+    attrs[2] |= (termios.CS8 | termios.CREAD | termios.CLOCAL)
+    attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON |
+                  termios.ISIG | termios.IEXTEN)
+    attrs[6][termios.VMIN] = 0
+    attrs[6][termios.VTIME] = 0
+    speed = BAUD_MAP.get(baud, termios.B9600)
+    attrs[4] = attrs[5] = speed
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+
+
+def configure_pty(fd: int) -> None:
+    """Configure PTY in raw mode"""
+    tty.setraw(fd, when=termios.TCSANOW)
+    attrs = termios.tcgetattr(fd)
+    attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+
+def parse_proc_cmdline() -> tuple[str, int]:
+    """
+    Parse serial configuration from /proc/cmdline
+
+    Returns:
+        (tty_name, baud)
+
+    Raises:
+        ValueError: No valid console parameter found
+    """
+    try:
+        with open(PROC_CMDLINE, 'r') as f:
+            cmdline = f.read().strip()
+    except Exception as e:
+        raise ValueError(f"Failed to read {PROC_CMDLINE}: {e}")
+
+    pattern = r'console=([a-zA-Z0-9]+)(?:,([0-9]+))?'
+    matches = re.findall(pattern, cmdline)
+
+    if not matches:
+        raise ValueError(f"No console= parameter found in {PROC_CMDLINE}")
+
+    tty_name, baud_str = matches[-1]
+    baud = int(baud_str) if baud_str else DEFAULT_BAUD
+
+    log.info(f"Parsed from /proc/cmdline: tty={tty_name}, baud={baud}")
+    return (tty_name, baud)
+
+
+def calculate_filter_timeout(baud: int, multiplier: int = 3) -> float:
+    """Calculate frame filter timeout based on baud rate"""
+    char_time = 10.0 / baud
+    return char_time * MAX_FRAME_BUFFER_SIZE * multiplier
+
+
+def logrotate_conf_path(link_id: str) -> str:
+    """Return the logrotate config path: /etc/logrotate.d/console-monitor-logging-<line>."""
+    return os.path.join(LOGROTATE_DIR, f"{LOGROTATE_CONF_PREFIX}{link_id}")
+
+
+def default_log_file(link_id: str) -> str:
+    """Return the default console log file path for a line."""
+    return DEFAULT_LOG_FILE_TEMPLATE.format(link_id)
+
+
+def validate_log_file_path(path: str) -> str:
+    """Reject log_file values that are unsafe to open or emit in a logrotate stanza."""
+    if not isinstance(path, str) or not path:
+        raise ValueError("log file path must be a non-empty string")
+    if not os.path.isabs(path):
+        raise ValueError("log file path must be an absolute path")
+    if any(ch.isspace() for ch in path):
+        raise ValueError("log file path must not contain whitespace")
+    if '{' in path or '}' in path:
+        raise ValueError("log file path must not contain '{' or '}'")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        raise ValueError("log file path must not contain control characters")
+    if any(ch in path for ch in ('"', "'", '`', '\\')):
+        raise ValueError("log file path must not contain quotes or backslashes")
+    return path
+
+
+def validate_logrotate_size(size: str) -> str:
+    """Reject logrotate_size values that cannot be interpolated into a stanza."""
+    size_str = size if isinstance(size, str) else str(size)
+    if not LOGROTATE_SIZE_PATTERN.fullmatch(size_str):
+        raise ValueError(f"invalid logrotate size '{size_str}'")
+    return size_str
+
+
+def build_logrotate_config(log_file: str, size: str, count: int) -> str:
+    """Build logrotate configuration for a console log file."""
+    quoted_path = '"{}"'.format(validate_log_file_path(log_file))
+    size = validate_logrotate_size(size)
+    return (
+        f"{quoted_path} {{\n"
+        f"    missingok\n"
+        f"    notifempty\n"
+        f"    size {size}\n"
+        f"    rotate {count}\n"
+        f"    compress\n"
+        f"    delaycompress\n"
+        f"    copytruncate\n"
+        f"}}\n"
+    )
+
+
+# ============================================================
+# PTY Bridge (runs as independent process, exec socat)
+# ============================================================
+
+def run_pty_bridge(link_id: str) -> int:
+    """
+    PTY Bridge entry point (runs as independent process)
+
+    This function:
+    1. Gets udev prefix (uses default if not available)
+    2. Executes socat to create a PTY pair, replacing current process
+
+    The socat command creates two linked PTY devices:
+    - /dev/{prefix}{link_id}-PTS (for user applications like picocom)
+    - /dev/{prefix}{link_id}-PTM (for SerialProxy)
+    """
+    log.info(f"[PTYBridge:{link_id}] Starting...")
+
+    # Get udev prefix
+    prefix = get_udev_prefix()
+
+    # Build PTY symlink paths
+    pts_path = f"/dev/{prefix}{link_id}{PTY_SYMLINK_SUFFIX_PTS}"
+    ptm_path = f"/dev/{prefix}{link_id}{PTY_SYMLINK_SUFFIX_PTM}"
+
+    log.info(f"[PTYBridge:{link_id}] Creating PTY pair: {pts_path} <-> {ptm_path}")
+
+    # Build socat command
+    # socat creates two linked PTYs with symlinks
+    socat_args = [
+        'socat',
+        '-d', '-d',  # Debug output
+        f'PTY,raw,echo=0,link={pts_path},mode=666',
+        f'PTY,raw,echo=0,link={ptm_path},mode=666',
+    ]
+
+    log.info(f"[PTYBridge:{link_id}] Exec: {' '.join(socat_args)}")
+
+    # Replace current process with socat
+    try:
+        os.execvp('socat', socat_args)
+    except Exception as e:
+        log.error(f"[PTYBridge:{link_id}] Failed to exec socat: {e}")
+        return EXIT_SERVICE_START_FAILED
+
+    # Should never reach here
+    return EXIT_SERVICE_START_FAILED
+
+
+# ============================================================
+# Proxy Service (runs as independent process)
+# ============================================================
+
+class ProxyService:
+    """
+    Proxy service for a single serial port (runs as independent process)
+
+    Startup flow:
+    1. Wait for udev prefix to be available (determines device path)
+    2. Wait for CONFIG_DB configuration to be ready
+    3. Wait for device symlink to exist
+    4. Wait for PTM symlink to exist
+    5. Initialize and run proxy main loop
+
+    Does not listen for CONFIG_DB changes. Configuration changes are handled
+    by DCE service restarting this process via systemctl.
+
+    Pending DUT output pauses serial reads, bounding the output queue to one
+    4096-byte read plus the frame filter's buffered tail. Heartbeat and frame
+    timeout observation pauses with those reads; signal handling and PTM input
+    remain active. Lossless physical UART reception still requires the sender
+    to honor flow control. Shutdown makes one best-effort nonblocking drain
+    and reports any undelivered output.
+    """
+
+    def __init__(self, link_id: str):
+        self.link_id = link_id
+        self.running = False
+
+        # Configuration (obtained in wait phases)
+        self.baud: int = DEFAULT_BAUD
+        self.device_path: str = ""
+        self.ptm_path: str = ""
+        self.logging_enabled: bool = False
+        self.log_file_path: str = ""
+
+        # Proxy resources
+        self.state_db: Optional[DBConnector] = None
+        self.state_table: Optional[Table] = None
+        self.mirror_state_table: Optional[Table] = None
+        self.mirror_manager: Optional[MirrorManager] = None
+        self.mirror_control_server: Optional[MirrorControlServer] = None
+        self.ser_fd: int = -1
+        self.ptm_fd: int = -1
+        self.log_fd: int = -1
+        self.filter: Optional[FrameFilter] = None
+        self._ptm_tx_pending = bytearray()
+        self._ptm_write_failed = False
+
+        # State tracking
+        self._current_oper_state: Optional[str] = None
+        self._last_heartbeat_time: float = 0.0
+        self._last_data_activity: float = 0.0
+        self._last_serial_data_time: float = 0.0
+        self._last_write_log_error: float = 0.0
+        self._write_log_error_count: int = 0
+        self._logging_status: Optional[str] = None
+        self._logging_error: str = ""
+        self._last_log_open_attempt: float = 0.0
+
+        # Wakeup pipe for signal handling
+        self._wake_r: int = -1
+        self._wake_w: int = -1
+
+    def run(self) -> int:
+        """
+        Main entry point: execute phases in sequence
+
+        Returns:
+            Exit code
+        """
+        self.running = True
+
+        # Phase 1: Get udev prefix
+        if not self._get_udev_prefix():
+            return EXIT_SERVICE_START_FAILED
+
+        # Phase 2: Wait for configuration
+        if not self._wait_for_config():
+            return EXIT_SERVICE_START_FAILED
+
+        # Phase 3: Wait for device
+        if not self._wait_for_device():
+            return EXIT_SERVICE_START_FAILED
+
+        # Phase 4: Wait for PTM
+        if not self._wait_for_ptm():
+            return EXIT_SERVICE_START_FAILED
+
+        # Phase 5: Initialize and run proxy
+        if not self._initialize():
+            return EXIT_SERVICE_START_FAILED
+
+        self._run_loop()
+        self._cleanup()
+
+        return EXIT_SERVICE_START_FAILED if self._ptm_write_failed else EXIT_SUCCESS
+
+    def _get_udev_prefix(self) -> bool:
+        """Phase 1: Get udev prefix"""
+        log.info(f"[{self.link_id}] Phase 1: Getting udev prefix...")
+
+        prefix = get_udev_prefix()
+        self.device_path = f"/dev/{prefix}{self.link_id}"
+        self.ptm_path = f"/dev/{prefix}{self.link_id}{PTY_SYMLINK_SUFFIX_PTM}"
+        log.info(f"[{self.link_id}] Udev prefix: {prefix}, device={self.device_path}")
+        return True
+
+    def _wait_for_config(self) -> bool:
+        """Phase 2: Wait for CONFIG_DB configuration"""
+        log.info(f"[{self.link_id}] Phase 2: Waiting for CONFIG_DB config...")
+
+        config_db = ConfigDBConnector(use_unix_socket_path=True)
+        config_db.connect(wait_for_init=True, retry_on=True)
+
+        while self.running:
+            entry = config_db.get_entry(CONSOLE_PORT_TABLE, self.link_id)
+            if entry:
+                self.baud = int(entry.get('baud_rate', DEFAULT_BAUD))
+                self.logging_enabled = entry.get('logging_enabled', 'no') == 'yes'
+                self.log_file_path = entry.get('log_file') or default_log_file(self.link_id)
+                log.info(f"[{self.link_id}] Config loaded: baud={self.baud}, "
+                         f"logging={'enabled' if self.logging_enabled else 'disabled'}, "
+                         f"log_file={self.log_file_path}")
+                log.debug(f"[{self.link_id}] Full CONSOLE_PORT entry: {entry}")
+                return True
+
+            log.debug(f"[{self.link_id}] Config not found, retrying in {RETRY_INTERVAL}s...")
+            time.sleep(RETRY_INTERVAL)
+
+        return False
+
+    def _wait_for_device(self) -> bool:
+        """Phase 3: Wait for device to exist"""
+        log.info(f"[{self.link_id}] Phase 3: Waiting for device {self.device_path}...")
+
+        while self.running:
+            if os.path.exists(self.device_path):
+                log.info(f"[{self.link_id}] Device {self.device_path} is ready")
+                return True
+
+            log.debug(f"[{self.link_id}] Device not found, retrying in {RETRY_INTERVAL}s...")
+            time.sleep(RETRY_INTERVAL)
+
+        return False
+
+    def _wait_for_ptm(self) -> bool:
+        """Phase 4: Wait for PTM symlink to exist"""
+        log.info(f"[{self.link_id}] Phase 4: Waiting for PTM {self.ptm_path}...")
+
+        while self.running:
+            if os.path.exists(self.ptm_path):
+                log.info(f"[{self.link_id}] PTM {self.ptm_path} is ready")
+                return True
+
+            log.debug(f"[{self.link_id}] PTM not found, retrying in {RETRY_INTERVAL}s...")
+            time.sleep(RETRY_INTERVAL)
+
+        return False
+
+    def _initialize(self) -> bool:
+        """Phase 5 init: open serial port, PTM, connect to Redis"""
+        try:
+            # Connect to STATE_DB
+            self.state_db = DBConnector("STATE_DB", 0)
+            self.state_table = Table(self.state_db, CONSOLE_PORT_TABLE)
+
+            # Create wakeup pipe for signal handling
+            self._wake_r, self._wake_w = os.pipe()
+            set_nonblocking(self._wake_r)
+
+            # Open serial port
+            self.ser_fd = os.open(self.device_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            configure_serial(self.ser_fd, self.baud)
+
+            # Open PTM
+            self.ptm_fd = os.open(self.ptm_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+
+            self._open_log_file()
+
+            # Create frame filter
+            self.filter = FrameFilter(
+                on_frame=self._on_frame_received,
+                on_user_data=self._on_user_data_received,
+            )
+
+            # Initialize mirror manager and control server
+            self.mirror_state_table = Table(self.state_db, "CONSOLE_MIRROR")
+            self.mirror_manager = MirrorManager(self.link_id, self.mirror_state_table)
+            self.mirror_control_server = MirrorControlServer(
+                self.link_id, self.mirror_manager
+            )
+            self.mirror_control_server.start()
+
+            self._last_heartbeat_time = time.monotonic()
+            self._last_data_activity = time.monotonic()
+
+            log.info(f"[{self.link_id}] Initialized: {self.device_path} <-> {self.ptm_path}")
+            return True
+
+        except Exception as e:
+            log.error(f"[{self.link_id}] Failed to initialize: {e}")
+            self._cleanup()
+            return False
+
+    def _run_loop(self) -> None:
+        """Phase 5 main loop: select() to handle serial and PTM data"""
+        filter_timeout = calculate_filter_timeout(self.baud)
+
+        while self.running:
+            try:
+                # Calculate select timeout
+                now = time.monotonic()
+                time_since_heartbeat = now - self._last_heartbeat_time
+                select_timeout = max(0.1, HEARTBEAT_TIMEOUT - time_since_heartbeat)
+                if self._ptm_tx_pending:
+                    select_timeout = HEARTBEAT_TIMEOUT
+
+                if self.logging_enabled and self.log_fd < 0 and self.log_file_path:
+                    remaining_log_retry = ERROR_LOG_INTERVAL - (now - self._last_log_open_attempt)
+                    if remaining_log_retry > 0:
+                        select_timeout = min(select_timeout, remaining_log_retry)
+                    else:
+                        select_timeout = 0
+
+                # If filter has pending data, consider filter timeout
+                if not self._ptm_tx_pending and self.filter and self.filter.has_pending_data():
+                    time_since_serial = now - self._last_serial_data_time
+                    remaining_filter_timeout = filter_timeout - time_since_serial
+                    if remaining_filter_timeout > 0:
+                        select_timeout = min(select_timeout, remaining_filter_timeout)
+                    else:
+                        select_timeout = 0
+
+                read_fds = [self.ptm_fd, self._wake_r]
+                if not self._ptm_tx_pending:
+                    read_fds.append(self.ser_fd)
+                write_fds = [self.ptm_fd] if self._ptm_tx_pending else []
+                readable, writable, _ = select.select(
+                    read_fds,
+                    write_fds, [],
+                    select_timeout
+                )
+
+                if not self.running:
+                    break
+
+                serial_data_received = False
+                for fd in readable:
+                    if fd == self.ser_fd:
+                        self._on_serial_read()
+                        serial_data_received = True
+                    elif fd == self.ptm_fd:
+                        self._on_ptm_read()
+                    elif fd == self._wake_r:
+                        # Clear wakeup pipe
+                        try:
+                            os.read(self._wake_r, 1024)
+                        except OSError:
+                            pass
+
+                if self.ptm_fd in writable:
+                    self._flush_ptm_tx()
+
+                # Check heartbeat timeout
+                self._check_heartbeat_timeout()
+                self._retry_log_open()
+
+                # Check filter timeout
+                if (not self._ptm_tx_pending and self.filter
+                        and self.filter.has_pending_data() and not serial_data_received):
+                    now = time.monotonic()
+                    if now - self._last_serial_data_time >= filter_timeout:
+                        self.filter.on_timeout()
+
+            except Exception as e:
+                if self.running:
+                    log.error(f"[{self.link_id}] Loop error: {e}")
+                    time.sleep(0.1)
+
+    def _open_log_file(self) -> bool:
+        """Open the configured log file and publish logging status to STATE_DB."""
+        self._last_log_open_attempt = time.monotonic()
+        if not self.logging_enabled or not self.log_file_path:
+            self.log_fd = -1
+            self._update_logging_state(LOGGING_STATUS_DISABLED)
+            return False
+        try:
+            validate_log_file_path(self.log_file_path)
+        except ValueError as e:
+            log.error(f"[{self.link_id}] Invalid log file path {self.log_file_path}: {e}")
+            self.log_fd = -1
+            self._update_logging_state(LOGGING_STATUS_FAILED, str(e))
+            return False
+        try:
+            self.log_fd = os.open(
+                self.log_file_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                0o640,
+            )
+            log.info(f"[{self.link_id}] Console logging enabled: {self.log_file_path}")
+            self._update_logging_state(LOGGING_STATUS_ACTIVE)
+            return True
+        except OSError as e:
+            log.error(f"[{self.link_id}] Failed to open log file {self.log_file_path}: {e}")
+            self.log_fd = -1
+            self._update_logging_state(LOGGING_STATUS_FAILED, str(e))
+            return False
+
+    def _retry_log_open(self) -> None:
+        """Retry a failed log open so a transient error can recover without restart."""
+        if not self.logging_enabled or self.log_fd >= 0 or not self.log_file_path:
+            return
+        if time.monotonic() - self._last_log_open_attempt < ERROR_LOG_INTERVAL:
+            return
+        self._open_log_file()
+
+    def _write_log(self, data: bytes) -> None:
+        """Write console I/O data to the configured log file."""
+        if self.log_fd < 0 or not data:
+            return
+        offset = 0
+        try:
+            while offset < len(data):
+                written = os.write(self.log_fd, data[offset:])
+                if written <= 0:
+                    raise OSError("short write")
+                offset += written
+        except OSError as e:
+            self._last_write_log_error, self._write_log_error_count = log_error_throttled(
+                self._last_write_log_error,
+                self._write_log_error_count,
+                f"[{self.link_id}] Failed to write to log file: {e}",
+            )
+            self._update_logging_state(LOGGING_STATUS_FAILED, str(e))
+            return
+        self._update_logging_state(LOGGING_STATUS_ACTIVE)
+
+    def _on_serial_read(self) -> None:
+        """Serial data read callback"""
+        if not self.running or not self.filter or self._ptm_tx_pending:
+            return
+        try:
+            data = os.read(self.ser_fd, 4096)
+            if data:
+                now = time.monotonic()
+                self._last_data_activity = now
+                self._last_serial_data_time = now
+                self.filter.process(data)
+        except (BlockingIOError, OSError):
+            pass
+
+    def _on_ptm_read(self) -> None:
+        """PTM data read callback"""
+        if not self.running:
+            return
+        try:
+            data = os.read(self.ptm_fd, 4096)
+            if data:
+                written = os.write(self.ser_fd, data)
+                if written and self.mirror_manager:
+                    self.mirror_manager.submit("tx", data[:written])
+        except (BlockingIOError, OSError):
+            pass
+
+    def _on_frame_received(self, frame: Frame) -> None:
+        """Frame received callback"""
+        if frame.is_heartbeat():
+            self._last_heartbeat_time = time.monotonic()
+            self._update_state("Up")
+            log.debug(f"[{self.link_id}] Heartbeat received (seq={frame.seq})")
+        else:
+            log.warning(f"[{self.link_id}] Unknown frame type: {frame.frame_type}")
+
+    def _on_user_data_received(self, data: bytes) -> None:
+        """User data callback (device -> user, includes echoed input)."""
+        self._write_log(data)
+        if self.ptm_fd >= 0:
+            self._ptm_tx_pending.extend(data)
+
+    def _flush_ptm_tx(self) -> None:
+        """Forward pending output once; retain short or temporarily blocked writes."""
+        if not self._ptm_tx_pending or self._ptm_write_failed:
+            return
+        data = bytes(self._ptm_tx_pending)
+        try:
+            written = os.write(self.ptm_fd, data)
+            if written <= 0:
+                raise OSError("PTM write made no progress")
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError as e:
+            log.error(f"[{self.link_id}] Failed to forward console output to PTM: {e}")
+            self._ptm_write_failed = True
+            self.running = False
+            return
+
+        del self._ptm_tx_pending[:written]
+        if self.mirror_manager:
+            self.mirror_manager.submit("rx", data[:written])
+        if not self._ptm_tx_pending:
+            # Resume the observation window after deliberately paused reads.
+            now = time.monotonic()
+            self._last_serial_data_time = now
+            self._last_data_activity = now
+
+    def _check_heartbeat_timeout(self) -> None:
+        """Check heartbeat timeout"""
+        if self._ptm_tx_pending:
+            return
+        now = time.monotonic()
+        time_since_heartbeat = now - self._last_heartbeat_time
+
+        if time_since_heartbeat >= HEARTBEAT_TIMEOUT:
+            # Check if there is data activity
+            time_since_data = now - self._last_data_activity
+            if time_since_data < HEARTBEAT_TIMEOUT:
+                # Data activity detected, reset heartbeat time and continue waiting
+                log.debug(f"[{self.link_id}] Heartbeat timeout but data activity detected")
+                self._last_heartbeat_time = now
+                return
+
+            # No heartbeat and no data activity
+            self._update_state("Unknown")
+            self._last_heartbeat_time = now  # Reset to avoid continuous triggering
+
+    def _update_state(self, oper_state: str) -> None:
+        """Update Redis state (only when state changes)"""
+        if oper_state == self._current_oper_state:
+            return
+
+        self._current_oper_state = oper_state
+        timestamp = str(int(time.time()))
+
+        try:
+            self.state_table.set(
+                self.link_id,
+                [("oper_state", oper_state), ("last_state_change", timestamp)]
+            )
+            log.info(f"[{self.link_id}] State: {oper_state}")
+        except Exception as e:
+            log.error(f"[{self.link_id}] Failed to update state: {e}")
+
+    def _update_logging_state(self, status: str, error: str = "") -> None:
+        """Publish logging runtime status to STATE_DB (only when it changes)."""
+        if status == self._logging_status and error == self._logging_error:
+            return
+
+        self._logging_status = status
+        self._logging_error = error
+        if self.state_table is None:
+            return
+
+        try:
+            fields = [(LOGGING_STATUS_KEY, status)]
+            if error:
+                fields.append((LOGGING_ERROR_KEY, error))
+            self.state_table.set(self.link_id, fields)
+            if not error:
+                self.state_table.hdel(self.link_id, LOGGING_ERROR_KEY)
+            extra = f" ({error})" if error else ""
+            log.info(f"[{self.link_id}] Logging status: {status}{extra}")
+        except Exception as e:
+            log.error(f"[{self.link_id}] Failed to update logging state: {e}")
+
+    def _cleanup_state(self) -> None:
+        """Cleanup STATE_DB state"""
+        try:
+            if self.state_table:
+                self.state_table.hdel(self.link_id, "oper_state")
+                self.state_table.hdel(self.link_id, "last_state_change")
+                self.state_table.hdel(self.link_id, LOGGING_STATUS_KEY)
+                self.state_table.hdel(self.link_id, LOGGING_ERROR_KEY)
+                log.info(f"[{self.link_id}] STATE_DB cleaned up")
+        except Exception as e:
+            log.error(f"[{self.link_id}] Failed to cleanup STATE_DB: {e}")
+
+    def _cleanup(self) -> None:
+        """Cleanup all resources"""
+        # Do not expose an incomplete control frame as user output on shutdown.
+        if self.filter and self.ptm_fd >= 0:
+            self.filter.on_timeout()
+        if self._ptm_tx_pending:
+            self._flush_ptm_tx()
+            if self._ptm_tx_pending:
+                log.warning(f"[{self.link_id}] Discarding {len(self._ptm_tx_pending)} bytes "
+                            "of undelivered console output during shutdown")
+                self._ptm_tx_pending.clear()
+
+        # Stop accepting new control requests before closing the current
+        # writer.  Shutdown is bounded and leaves any unfinished source logs.
+        if self.mirror_control_server:
+            self.mirror_control_server.stop()
+            self.mirror_control_server = None
+        if self.mirror_manager:
+            self.mirror_manager.shutdown()
+            self.mirror_manager = None
+
+        # Cleanup STATE_DB
+        self._cleanup_state()
+
+        # Close file descriptors
+        for fd in (self._wake_r, self._wake_w, self.ser_fd, self.ptm_fd, self.log_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        self._wake_r = self._wake_w = -1
+        self.ser_fd = self.ptm_fd = self.log_fd = -1
+        log.info(f"[{self.link_id}] Cleanup complete")
+
+    def stop(self) -> None:
+        """Stop service (signal handler)"""
+        self.running = False
+
+        # Wake up select loop
+        if self._wake_w >= 0:
+            try:
+                os.write(self._wake_w, b'x')
+            except OSError:
+                pass
+
+
+# ============================================================
+# DCE Service (manages pty-bridge and proxy services via systemctl)
+# ============================================================
+
+class DCEService:
+    """
+    DCE side main service: manages pty-bridge and proxy services via systemctl
+
+    Uses ConfigDBConnector's subscribe/listen pattern to monitor CONFIG_DB changes,
+    following SONiC daemon conventions.
+
+    Service management order:
+    - Start: pty-bridge first, then proxy
+    - Stop: proxy first, then pty-bridge
+    - Restart: stop both, then start both
+    """
+
+    def __init__(self):
+        self.config_db: Optional[ConfigDBConnector] = None
+        self.active_links: Set[str] = set()  # Currently active link_ids
+        self.running: bool = False
+
+        # Cache for detecting configuration changes
+        self._config_cache: Dict[str, dict] = {}
+        self._logrotate_links: Set[str] = set()
+
+    def start(self) -> bool:
+        """Start service"""
+        try:
+            self.config_db = ConfigDBConnector(use_unix_socket_path=True)
+            self.config_db.connect(wait_for_init=True, retry_on=True)
+            log.info("DCE: ConfigDB connected")
+
+            self.running = True
+            return True
+
+        except Exception as e:
+            log.error(f"DCE: Failed to start: {e}")
+            return False
+
+    def register_callbacks(self) -> None:
+        """Register CONFIG_DB change callbacks"""
+
+        def make_callback(func):
+            def callback(table, key, data):
+                if data is None:
+                    op = "DEL"
+                    data = {}
+                else:
+                    op = "SET"
+                return func(key, op, data)
+            return callback
+
+        self.config_db.subscribe(CONSOLE_PORT_TABLE,
+                                 make_callback(self.console_port_handler))
+        self.config_db.subscribe(CONSOLE_SWITCH_TABLE,
+                                 make_callback(self.console_switch_handler))
+
+        log.info("DCE: Callbacks registered")
+
+    def run(self) -> None:
+        """Main loop: listen for CONFIG_DB changes"""
+        try:
+            self.config_db.listen(init_data_handler=self._load_initial_config)
+        except KeyboardInterrupt:
+            log.info("DCE: Received keyboard interrupt")
+        except Exception as e:
+            if self.running:
+                log.error(f"DCE: Listen error: {e}")
+
+    def stop(self) -> None:
+        """Stop service"""
+        self.running = False
+
+        # Stop all services (proxy first, then pty-bridge)
+        for link_id in list(self.active_links):
+            self._stop_link(link_id)
+        self.active_links.clear()
+
+        log.info("DCE: Stopped")
+
+    def _load_initial_config(self, init_data: dict) -> None:
+        """Load initial configuration"""
+        log.info(f"DCE: Loading initial config: {list(init_data.keys())}")
+        self._sync()
+
+    def console_port_handler(self, key: str, op: str, data: dict) -> None:
+        """CONSOLE_PORT table change handler"""
+        log.info(f"DCE: CONSOLE_PORT change: key={key}, op={op}, data={data}")
+        if op == "DEL":
+            log.warning(f"DCE: [{key}] CONSOLE_PORT deleted from CONFIG_DB")
+        elif op == "SET" and self.config_db:
+            try:
+                full_entry = self.config_db.get_entry(CONSOLE_PORT_TABLE, key)
+                log.info(f"DCE: [{key}] CONSOLE_PORT full entry after change: {full_entry}")
+            except Exception as e:
+                log.debug(f"DCE: [{key}] Failed to read full CONSOLE_PORT entry: {e}")
+        self._sync()
+
+    def console_switch_handler(self, key: str, op: str, data: dict) -> None:
+        """CONSOLE_SWITCH table change handler"""
+        log.info(f"DCE: CONSOLE_SWITCH change: key={key}, op={op}, data={data}")
+        self._sync()
+
+    def _check_feature_enabled(self) -> Optional[bool]:
+        """Return True/False when console_mgmt is readable, or None on lookup failure.
+
+        None must not be treated as disabled: callers skip destructive work
+        (stopping proxies, deleting logrotate confs) when the read fails.
+        """
+        try:
+            entry = self.config_db.get_entry(CONSOLE_SWITCH_TABLE, "console_mgmt")
+            if entry:
+                if entry.get("enabled", "") == "yes":
+                    return True
+            log.warning("DCE: Console switch feature is disabled")
+            return False
+        except Exception as e:
+            log.error(f"DCE: Failed to check feature status: {e}")
+            return None
+
+    def _get_all_configs(self) -> Dict[str, dict]:
+        """Get all serial port configurations"""
+        configs = {}
+        try:
+            table_data = self.config_db.get_table(CONSOLE_PORT_TABLE)
+            for key, entry in table_data.items():
+                key_str = str(key) if not isinstance(key, str) else key
+                configs[key_str] = {
+                    "baud": int(entry.get("baud_rate", DEFAULT_BAUD)),
+                    "logging_enabled": entry.get("logging_enabled", "no"),
+                    "log_file": entry.get("log_file") or default_log_file(key_str),
+                    "logrotate_size": entry.get("logrotate_size", DEFAULT_LOGROTATE_SIZE),
+                    "logrotate_count": str(entry.get("logrotate_count", DEFAULT_LOGROTATE_COUNT)),
+                }
+        except Exception as e:
+            log.error(f"DCE: Failed to get configs: {e}")
+        return configs
+
+    @staticmethod
+    def _config_changed_keys(old_config: dict, new_config: dict) -> set:
+        """Return keys whose values differ between two cached port config dicts."""
+        keys = set(old_config) | set(new_config)
+        return {key for key in keys if old_config.get(key) != new_config.get(key)}
+
+    def _sync(self) -> None:
+        """Sync services with CONFIG_DB"""
+        # Check if feature is enabled
+        enabled = self._check_feature_enabled()
+        if enabled is None:
+            log.error("DCE: Skipping sync; failed to read console_mgmt status")
+            return
+        if not enabled:
+            if self.active_links:
+                log.info("DCE: Feature disabled, stopping all services")
+                for link_id in list(self.active_links):
+                    self._stop_link(link_id)
+                self.active_links.clear()
+                self._config_cache.clear()
+            self._sync_logrotate_configs()
+            return
+
+        # Get configuration
+        redis_configs = self._get_all_configs()
+        redis_ids = set(redis_configs.keys())
+        current_ids = self.active_links.copy()
+
+        # Stop links not in configuration
+        for link_id in current_ids - redis_ids:
+            self._stop_link(link_id)
+            self.active_links.discard(link_id)
+            self._config_cache.pop(link_id, None)
+
+        # Start new links
+        for link_id in redis_ids - current_ids:
+            if self._start_link(link_id):
+                self.active_links.add(link_id)
+                self._config_cache[link_id] = redis_configs[link_id]
+
+        # Restart links with changed configuration (e.g., baud rate, logging).
+        # Skip restart if logrotate_size/logrotate_count alone changed.
+        _LOGROTATE_CONFIG_KEYS = frozenset({"logrotate_size", "logrotate_count"})
+        for link_id in redis_ids & current_ids:
+            new_config = redis_configs[link_id]
+            old_config = self._config_cache.get(link_id, {})
+            if new_config == old_config:
+                continue
+            changed_keys = self._config_changed_keys(old_config, new_config)
+            if changed_keys <= _LOGROTATE_CONFIG_KEYS:
+                self._config_cache[link_id] = new_config
+                continue
+            log.info(f"DCE: [{link_id}] Config changed: {old_config} -> {new_config}")
+            if ("logging_enabled" in changed_keys or "log_file" in changed_keys):
+                log.warning(f"DCE: [{link_id}] Logging config changed, proxy will restart")
+            self._restart_link(link_id)
+            self._config_cache[link_id] = new_config
+
+        self._sync_logrotate_configs()
+        log.info(f"DCE: Sync complete, {len(self.active_links)} links active")
+
+    def _get_logging_configs(self) -> Optional[Dict[str, dict]]:
+        """Get console logging configuration for all ports with logging enabled.
+
+        Returns None if CONFIG_DB cannot be read so callers can skip
+        destructive logrotate reconciliation. An empty dict means the table
+        was read successfully and no ports currently have logging enabled.
+        """
+        configs = {}
+        try:
+            table_data = self.config_db.get_table(CONSOLE_PORT_TABLE)
+        except Exception as e:
+            log.error(f"DCE: Failed to get logging configs: {e}")
+            return None
+
+        for key, entry in table_data.items():
+            key_str = str(key) if not isinstance(key, str) else key
+            if entry.get("logging_enabled", "no") != "yes":
+                continue
+            try:
+                configs[key_str] = {
+                    "log_file": validate_log_file_path(
+                        entry.get("log_file") or default_log_file(key_str)
+                    ),
+                    "logrotate_size": validate_logrotate_size(
+                        entry.get("logrotate_size", DEFAULT_LOGROTATE_SIZE)
+                    ),
+                    "logrotate_count": int(entry.get("logrotate_count", DEFAULT_LOGROTATE_COUNT)),
+                }
+            except (TypeError, ValueError, AttributeError) as e:
+                log.error(f"DCE: [{key_str}] Skipping invalid logging config: {e}")
+        return configs
+
+    def _sync_logrotate_configs(self) -> None:
+        """Create or remove logrotate configs for configured console log files."""
+        desired_links = set()
+        try:
+            enabled = self._check_feature_enabled()
+            if enabled is None:
+                log.error("DCE: Skipping logrotate sync; failed to read console_mgmt status")
+                return
+            if enabled:
+                logging_configs = self._get_logging_configs()
+                if logging_configs is None:
+                    log.error("DCE: Skipping logrotate sync; CONFIG_DB read failed")
+                    return
+            else:
+                logging_configs = {}
+            desired_links = set(logging_configs.keys())
+
+            for link_id, cfg in logging_configs.items():
+                conf_path = logrotate_conf_path(link_id)
+                conf_content = build_logrotate_config(
+                    cfg["log_file"],
+                    cfg["logrotate_size"],
+                    cfg["logrotate_count"],
+                )
+                try:
+                    with open(conf_path, 'w') as conf_file:
+                        conf_file.write(conf_content)
+                    log.info(f"DCE: [{link_id}] Updated logrotate config: {conf_path}")
+                except OSError as e:
+                    log.error(f"DCE: [{link_id}] Failed to write logrotate config {conf_path}: {e}")
+
+            # Stale logrotate conf files left by a previous DCE run are cleaned up.
+            # And only the desired_links conf files are retained.
+            # Files matching prefix console-monitor-logging-* are managed here.
+            existing_links = set()
+            pattern = os.path.join(LOGROTATE_DIR, f"{LOGROTATE_CONF_PREFIX}*")
+            for conf_path in glob.glob(pattern):
+                existing_links.add(os.path.basename(conf_path)[len(LOGROTATE_CONF_PREFIX):])
+
+            for link_id in existing_links - desired_links:
+                conf_path = logrotate_conf_path(link_id)
+                try:
+                    os.remove(conf_path)
+                    log.info(f"DCE: [{link_id}] Removed logrotate config: {conf_path}")
+                except OSError as e:
+                    log.error(f"DCE: [{link_id}] Failed to remove logrotate config {conf_path}: {e}")
+
+            self._logrotate_links = desired_links
+        except Exception as e:
+            log.error(f"DCE: Failed to sync logrotate configs: {e}")
+
+    def _start_link(self, link_id: str) -> bool:
+        """Start pty-bridge and proxy for a link (pty-bridge first, then proxy)"""
+        log.info(f"DCE: [{link_id}] Starting services...")
+
+        # Start pty-bridge first
+        if not self._start_pty_bridge(link_id):
+            log.error(f"DCE: [{link_id}] Failed to start pty-bridge")
+            return False
+
+        # Then start proxy
+        if not self._start_proxy(link_id):
+            log.error(f"DCE: [{link_id}] Failed to start proxy, stopping pty-bridge")
+            self._stop_pty_bridge(link_id)
+            return False
+
+        log.info(f"DCE: [{link_id}] All services started")
+        return True
+
+    def _stop_link(self, link_id: str) -> bool:
+        """Stop proxy and pty-bridge for a link (proxy first, then pty-bridge)"""
+        log.info(f"DCE: [{link_id}] Stopping services...")
+
+        # Stop proxy first
+        self._stop_proxy(link_id)
+
+        # Then stop pty-bridge
+        self._stop_pty_bridge(link_id)
+
+        log.info(f"DCE: [{link_id}] All services stopped")
+        return True
+
+    def _restart_link(self, link_id: str) -> bool:
+        """Restart all services for a link"""
+        log.info(f"DCE: [{link_id}] Restarting services...")
+
+        # Stop both (proxy first, then pty-bridge)
+        self._stop_proxy(link_id)
+        self._stop_pty_bridge(link_id)
+
+        # Start both (pty-bridge first, then proxy)
+        if not self._start_pty_bridge(link_id):
+            return False
+        if not self._start_proxy(link_id):
+            self._stop_pty_bridge(link_id)
+            return False
+
+        log.info(f"DCE: [{link_id}] All services restarted")
+        return True
+
+    def _start_pty_bridge(self, link_id: str) -> bool:
+        """Start a pty-bridge service via systemctl"""
+        service_name = PTY_BRIDGE_SERVICE_TEMPLATE.format(link_id)
+        try:
+            result = subprocess.run(
+                ['systemctl', 'start', service_name],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            if result.returncode == 0:
+                log.info(f"DCE: [{link_id}] PTY bridge service started")
+                return True
+            else:
+                log.error(f"DCE: [{link_id}] Failed to start pty-bridge: {result.stderr}")
+                return False
+        except subprocess.TimeoutExpired:
+            log.error(f"DCE: [{link_id}] Timeout starting pty-bridge")
+            return False
+        except Exception as e:
+            log.error(f"DCE: [{link_id}] Error starting pty-bridge: {e}")
+            return False
+
+    def _stop_pty_bridge(self, link_id: str) -> bool:
+        """Stop a pty-bridge service via systemctl"""
+        service_name = PTY_BRIDGE_SERVICE_TEMPLATE.format(link_id)
+        try:
+            result = subprocess.run(
+                ['systemctl', 'stop', service_name],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            if result.returncode == 0:
+                log.info(f"DCE: [{link_id}] PTY bridge service stopped")
+                return True
+            else:
+                log.error(f"DCE: [{link_id}] Failed to stop pty-bridge: {result.stderr}")
+                return False
+        except subprocess.TimeoutExpired:
+            log.error(f"DCE: [{link_id}] Timeout stopping pty-bridge")
+            return False
+        except Exception as e:
+            log.error(f"DCE: [{link_id}] Error stopping pty-bridge: {e}")
+            return False
+
+    def _start_proxy(self, link_id: str) -> bool:
+        """Start a proxy service via systemctl"""
+        service_name = PROXY_SERVICE_TEMPLATE.format(link_id)
+        try:
+            result = subprocess.run(
+                ['systemctl', 'start', service_name],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            if result.returncode == 0:
+                log.info(f"DCE: [{link_id}] Proxy service started")
+                return True
+            else:
+                log.error(f"DCE: [{link_id}] Failed to start proxy: {result.stderr}")
+                return False
+        except subprocess.TimeoutExpired:
+            log.error(f"DCE: [{link_id}] Timeout starting proxy")
+            return False
+        except Exception as e:
+            log.error(f"DCE: [{link_id}] Error starting proxy: {e}")
+            return False
+
+    def _stop_proxy(self, link_id: str) -> bool:
+        """Stop a proxy service via systemctl"""
+        service_name = PROXY_SERVICE_TEMPLATE.format(link_id)
+        try:
+            result = subprocess.run(
+                ['systemctl', 'stop', service_name],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            if result.returncode == 0:
+                log.info(f"DCE: [{link_id}] Proxy service stopped")
+                return True
+            else:
+                log.error(f"DCE: [{link_id}] Failed to stop proxy: {result.stderr}")
+                return False
+        except subprocess.TimeoutExpired:
+            log.error(f"DCE: [{link_id}] Timeout stopping proxy")
+            return False
+        except Exception as e:
+            log.error(f"DCE: [{link_id}] Error stopping proxy: {e}")
+            return False
+
+
+# ============================================================
+# DTE Service
+# ============================================================
+
+class DTEService:
+    """
+    DTE side service: sends heartbeat frames
+    """
+
+    def __init__(self, tty_name: str, baud: int):
+        self.tty_name = tty_name
+        self.baud = baud
+        self.device_path = f"/dev/{tty_name}"
+
+        self.config_db: Optional[ConfigDBConnector] = None
+
+        self.running: bool = False
+        self.enabled: bool = False
+        self.seq: int = 0
+
+        self._heartbeat_thread: Optional[threading.Thread] = None
+        self._heartbeat_stop: threading.Event = threading.Event()
+
+    def start(self) -> bool:
+        """Start service"""
+        try:
+            self.config_db = ConfigDBConnector(use_unix_socket_path=True)
+            self.config_db.connect(wait_for_init=True, retry_on=True)
+            log.info("DTE: ConfigDB connected")
+
+            self.running = True
+            log.info(f"DTE: Service initialized: {self.device_path}")
+            return True
+
+        except Exception as e:
+            log.error(f"DTE: Failed to start: {e}")
+            return False
+
+    def register_callbacks(self) -> None:
+        """Register CONFIG_DB change callbacks"""
+
+        def make_callback(func):
+            def callback(table, key, data):
+                if data is None:
+                    op = "DEL"
+                    data = {}
+                else:
+                    op = "SET"
+                return func(key, op, data)
+            return callback
+
+        self.config_db.subscribe(CONSOLE_SWITCH_TABLE,
+                                 make_callback(self.console_switch_handler))
+
+        log.info("DTE: Callbacks registered")
+
+    def run(self) -> None:
+        """Main loop"""
+        try:
+            self.config_db.listen(init_data_handler=self._load_initial_config)
+        except KeyboardInterrupt:
+            log.info("DTE: Received keyboard interrupt")
+        except Exception as e:
+            if self.running:
+                log.error(f"DTE: Listen error: {e}")
+
+    def stop(self) -> None:
+        """Stop service"""
+        self.running = False
+        self._stop_heartbeat()
+        log.info("DTE: Stopped")
+
+    def _load_initial_config(self, init_data: dict) -> None:
+        """Load initial configuration"""
+        log.info(f"DTE: Loading initial config: {list(init_data.keys())}")
+
+        self.enabled = self._check_enabled()
+        log.info(f"DTE: Initial enabled state: {self.enabled}")
+
+        if self.enabled:
+            self._start_heartbeat()
+
+    def console_switch_handler(self, key: str, op: str, data: dict) -> None:
+        """CONSOLE_SWITCH table change handler"""
+        log.info(f"DTE: CONSOLE_SWITCH change: key={key}, op={op}")
+
+        new_enabled = self._check_enabled()
+        if new_enabled != self.enabled:
+            log.info(f"DTE: Enabled state changed: {self.enabled} -> {new_enabled}")
+            self.enabled = new_enabled
+
+            if self.enabled:
+                self._start_heartbeat()
+            else:
+                self._stop_heartbeat()
+
+    def _check_enabled(self) -> bool:
+        """Check the enabled field of controlled_device"""
+        try:
+            entry = self.config_db.get_entry(CONSOLE_SWITCH_TABLE, "controlled_device")
+            if entry:
+                return entry.get("enabled", "") == "yes"
+            return False
+        except Exception as e:
+            log.warning(f"DTE: Failed to check enabled status: {e}")
+            return False
+
+    def _start_heartbeat(self) -> None:
+        """Start heartbeat thread"""
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            return
+
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._heartbeat_thread.start()
+        log.info("DTE: Heartbeat thread started")
+
+    def _stop_heartbeat(self) -> None:
+        """Stop heartbeat thread"""
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=2.0)
+        self._heartbeat_thread = None
+        log.info("DTE: Heartbeat thread stopped")
+
+    def _heartbeat_loop(self) -> None:
+        """Heartbeat send loop"""
+        while not self._heartbeat_stop.is_set():
+            self._send_heartbeat()
+            self._heartbeat_stop.wait(HEARTBEAT_INTERVAL)
+
+    def _send_heartbeat(self) -> None:
+        """Send heartbeat frame"""
+        frame = Frame.create_heartbeat(self.seq)
+        frame_bytes = frame.build()
+
+        try:
+            fd = os.open(self.device_path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                os.write(fd, frame_bytes)
+                log.debug(f"DTE: Sent heartbeat (seq={self.seq})")
+                log_binary_data(frame_bytes, "DTE→Serial")
+                self.seq = (self.seq + 1) % 256
+            finally:
+                os.close(fd)
+        except Exception as e:
+            log.error(f"DTE: Failed to send heartbeat: {e}")
+
+
+# ============================================================
+# Main Program Entry
+# ============================================================
+
+def signal_handler(signum, frame):
+    """Global signal handler"""
+    log.info(f"Received signal {signum}")
+    raise SystemExit(0)
+
+
+def run_dce() -> int:
+    """DCE service entry point"""
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    signal.signal(signal.SIGHUP, signal_handler)
+
+    service = DCEService()
+
+    if not service.start():
+        return EXIT_SERVICE_START_FAILED
+
+    try:
+        service.register_callbacks()
+        service.run()
+    except SystemExit:
+        pass
+    finally:
+        service.stop()
+
+    return EXIT_SUCCESS
+
+
+def run_proxy(link_id: str) -> int:
+    """Proxy service entry point (runs as independent process)"""
+    service = ProxyService(link_id)
+
+    # Setup signal handler to stop service gracefully
+    def stop_handler(signum, frame):
+        log.info(f"Received signal {signum}")
+        service.stop()
+
+    signal.signal(signal.SIGINT, stop_handler)
+    signal.signal(signal.SIGTERM, stop_handler)
+    signal.signal(signal.SIGHUP, stop_handler)
+
+    return service.run()
+
+
+def run_dte(tty_name: Optional[str], baud: Optional[int]) -> int:
+    """DTE service entry point"""
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    signal.signal(signal.SIGHUP, signal_handler)
+
+    if tty_name:
+        baud = baud if baud else DEFAULT_BAUD
+        log.info(f"DTE: Using command line args: tty={tty_name}, baud={baud}")
+    else:
+        try:
+            tty_name, baud = parse_proc_cmdline()
+        except ValueError as e:
+            log.error(f"DTE: Failed to get serial config: {e}")
+            return EXIT_SERIAL_CONFIG_ERROR
+
+    service = DTEService(tty_name, baud)
+
+    if not service.start():
+        return EXIT_SERVICE_START_FAILED
+
+    try:
+        service.register_callbacks()
+        service.run()
+    except SystemExit:
+        pass
+    finally:
+        service.stop()
+
+    return EXIT_SUCCESS
+
+
+def main():
+    """
+    Unified entry point
+
+    Usage:
+        console-monitor pty-bridge <link>        # Run PTY bridge for a port
+        console-monitor dce [-l debug]           # Run DCE service
+        console-monitor proxy [-l debug] <link>  # Run proxy for a specific port
+        console-monitor dte [-l debug] [tty] [baud]  # Run DTE service
+    """
+    # Create main parser with subcommands
+    parser = argparse.ArgumentParser(
+        description='Console Monitor Service',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''
+Examples:
+  console-monitor pty-bridge 1        # Run PTY bridge for link 1 (exec socat)
+  console-monitor dce -l debug        # Run DCE service with debug logging
+  console-monitor proxy 1             # Run proxy for link 1
+  console-monitor proxy -l debug 2    # Run proxy for link 2 with debug logging
+  console-monitor dte                 # Run DTE service (auto-detect from /proc/cmdline)
+  console-monitor dte -l debug ttyS0 9600  # Run DTE service with specified TTY
+'''
+    )
+
+    subparsers = parser.add_subparsers(dest='mode', help='Service mode')
+
+    # PTY Bridge subcommand
+    pty_bridge_parser = subparsers.add_parser('pty-bridge', help='Run PTY bridge for a port (exec socat)')
+    pty_bridge_parser.add_argument('-l', '--log-level',
+                                   choices=['debug', 'info', 'warning', 'error', 'critical'],
+                                   default='info', help='Set log level (default: info)')
+    pty_bridge_parser.add_argument('link_id', help='Link ID (console port number)')
+
+    # DCE subcommand
+    dce_parser = subparsers.add_parser('dce', help='Run DCE (Console Server) service')
+    dce_parser.add_argument('-l', '--log-level',
+                            choices=['debug', 'info', 'warning', 'error', 'critical'],
+                            default='info', help='Set log level (default: info)')
+
+    # Proxy subcommand
+    proxy_parser = subparsers.add_parser('proxy', help='Run proxy for a specific serial port')
+    proxy_parser.add_argument('-l', '--log-level',
+                              choices=['debug', 'info', 'warning', 'error', 'critical'],
+                              default='info', help='Set log level (default: info)')
+    proxy_parser.add_argument('link_id', help='Link ID (console port number)')
+
+    # DTE subcommand
+    dte_parser = subparsers.add_parser('dte', help='Run DTE (SONiC Switch) service')
+    dte_parser.add_argument('-l', '--log-level',
+                            choices=['debug', 'info', 'warning', 'error', 'critical'],
+                            default='info', help='Set log level (default: info)')
+    dte_parser.add_argument('tty_name', nargs='?', default=None, help='TTY device name')
+    dte_parser.add_argument('baud', nargs='?', type=int, default=None, help='Baud rate')
+
+    args = parser.parse_args()
+
+    if not args.mode:
+        parser.print_help()
+        sys.exit(EXIT_INVALID_MODE)
+
+    # Set log level
+    set_log_level(args.log_level)
+
+    # Dispatch to appropriate service
+    if args.mode == "pty-bridge":
+        sys.exit(run_pty_bridge(args.link_id))
+    elif args.mode == "dce":
+        sys.exit(run_dce())
+    elif args.mode == "proxy":
+        sys.exit(run_proxy(args.link_id))
+    elif args.mode == "dte":
+        sys.exit(run_dte(args.tty_name, args.baud))
+
+
+if __name__ == "__main__":
+    main()

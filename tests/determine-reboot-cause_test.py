@@ -9,6 +9,21 @@ import re
 from swsscommon import swsscommon
 from sonic_py_common.general import load_module_from_source
 
+
+# The platform-specific module `sonic_platform` may or may not be installed on the system hosting
+# the tests. In the build containers, it may coincidentally be installed, depending on the build
+# order. But, this test and the modules it tests are designed for the `sonic_platform` module to be
+# absent in the test environment. E.g., code that depends on DeviceInfo is bypassed when
+# `import sonic_platform` fails; otherwise, if it succeeds, and the environment is not set up like
+# a SONiC device host, the platform information may not be available and exceptions are thrown.
+# So remove the module if it's imported, and set to None to block a future import.
+@pytest.fixture(scope="module", autouse=True)
+def _remove_sonic_platform():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, 'sonic_platform', None)
+        yield
+
+
 # TODO: Remove this if/else block once we no longer support Python 2
 if sys.version_info.major == 3:
     from unittest import mock
@@ -219,6 +234,76 @@ class TestDetermineRebootCause(object):
                     previous_reboot_cause, additional_info = determine_reboot_cause.determine_reboot_cause()
                     assert previous_reboot_cause == EXPECTED_FIND_SOFTWARE_KERNEL_PANIC
                     assert additional_info == "N/A"
+
+    @pytest.mark.parametrize(
+        "hardware_cause,software_cause,expected_cause,expected_additional",
+        [
+            (
+                ("Power down request from BMC", "rail off"),
+                "graceful shutdown from BMC",
+                "graceful shutdown from BMC",
+                "Power down request from BMC (rail off)",
+            ),
+            (
+                ("Power down request from BMC", None),
+                REBOOT_CAUSE_USER,
+                "Power down request from BMC",
+                REBOOT_CAUSE_USER,
+            ),
+            (
+                ("Power down request from BMC", None),
+                "graceful shutdown from BMC (retry)",
+                "Power down request from BMC",
+                "graceful shutdown from BMC (retry)",
+            ),
+            (
+                ("Power Loss", None),
+                "graceful shutdown from BMC",
+                "Power Loss",
+                "graceful shutdown from BMC",
+            ),
+            (
+                (REBOOT_CAUSE_NON_HARDWARE, None),
+                "graceful shutdown from BMC",
+                "graceful shutdown from BMC",
+                "N/A",
+            ),
+        ],
+        ids=[
+            "graceful-bmc-cut", "forced-bmc-cut", "graceful-superstring",
+            "other-power-loss", "non-hardware",
+        ],
+    )
+    def test_determine_reboot_cause_graceful_bmc_display_rule(
+            self, hardware_cause, software_cause, expected_cause, expected_additional):
+        with (
+            mock.patch(
+                "determine_reboot_cause.get_reboot_cause_from_platform",
+                return_value=hardware_cause,
+            ),
+            mock.patch(
+                "determine_reboot_cause.find_software_reboot_cause",
+                return_value=software_cause,
+            ),
+            mock.patch(
+                "determine_reboot_cause.find_proc_cmdline_reboot_cause",
+                return_value=None,
+            ),
+        ):
+            previous_reboot_cause, additional_info = (
+                determine_reboot_cause.determine_reboot_cause()
+            )
+
+        assert previous_reboot_cause == expected_cause
+        assert additional_info == expected_additional
+
+    def test_bmc_power_down_cause_matches_chassis_base(self):
+        from sonic_platform_base.chassis_base import ChassisBase
+
+        assert (
+            determine_reboot_cause.REBOOT_CAUSE_POWER_DOWN_REQUEST_FROM_BMC ==
+            ChassisBase.REBOOT_CAUSE_POWER_DOWN_REQUEST_FROM_BMC
+        )
 
     @mock.patch('determine_reboot_cause.REBOOT_CAUSE_DIR', os.path.join(os.getcwd(), REBOOT_CAUSE_DIR))
     @mock.patch('determine_reboot_cause.REBOOT_CAUSE_HISTORY_DIR', os.path.join(os.getcwd(), 'host/reboot-cause/history/'))

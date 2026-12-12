@@ -3,8 +3,9 @@ import sys
 import time
 import signal
 import psutil
+import pytest
 import swsscommon as swsscommon_package
-from subprocess import CalledProcessError
+from subprocess import CalledProcessError, CompletedProcess
 from sonic_py_common import device_info
 from swsscommon import swsscommon
 from parameterized import parameterized
@@ -16,6 +17,7 @@ from tests.common.mock_configdb import MockConfigDb, MockDBConnector
 from pyfakefs.fake_filesystem_unittest import patchfs
 from deepdiff import DeepDiff
 from unittest.mock import call
+from contextlib import ExitStack
 
 test_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 modules_path = os.path.dirname(test_path)
@@ -30,11 +32,84 @@ hostcfgd.DBConnector = MockDBConnector
 hostcfgd.Table = mock.Mock()
 
 
-class TesNtpCfgd(TestCase):
+class TestAaaServerFields(TestCase):
+    def test_valid_values(self):
+        self.assertTrue(hostcfgd.aaa_server_fields_safe({
+            'ip': '192.0.2.1', 'bind_dn': 'cn=User Name,dc=example',
+            'priority': 1,
+        }))
+        self.assertTrue(hostcfgd.aaa_server_fields_safe(
+            {'ip': '192.0.2.1', 'nas_id': 'switch-1'},
+            hostcfgd.RADIUS_CONFIG_TOKEN_FIELDS))
+
+    @parameterized.expand([(10,), (13,), (0,)])
+    def test_invalid_values(self, codepoint):
+        self.assertFalse(hostcfgd.aaa_server_fields_safe({
+            'field': 'line' + chr(codepoint) + 'break',
+        }))
+
+    @parameterized.expand([('switch retry=0',), ('switch\tretry=0',)])
+    def test_radius_pam_token_separators_are_rejected(self, nas_id):
+        self.assertFalse(hostcfgd.aaa_server_fields_safe(
+            {'nas_id': nas_id}, hostcfgd.RADIUS_CONFIG_TOKEN_FIELDS))
+
+    def test_tacplus_config_separator_is_rejected(self):
+        self.assertFalse(hostcfgd.aaa_server_fields_safe(
+            {'passkey': 'secret,timeout=0'},
+            hostcfgd.TACPLUS_CONFIG_TOKEN_FIELDS, token_delimiters=','))
+
+    def test_invalid_server_fields_do_not_reach_templates(self):
+        aaa = hostcfgd.AaaCfg(None)
+        aaa.tacplus_global = {'src_ip': '192.0.2.1\nsource'}
+        aaa.tacplus_servers = {
+            '192.0.2.11': {'priority': '1', 'passkey': 'invalid\nkey'},
+            '192.0.2.12': {'priority': '1', 'passkey': 'validkey'},
+        }
+        aaa.radius_servers = {
+            '192.0.2.21': {'passkey': 'invalid\rkey'},
+            '192.0.2.22': {'passkey': 'validkey'},
+            '192.0.2.23': {'nas_id': 'switch\tretry=0'},
+        }
+        aaa.ldap_servers = {
+            '192.0.2.31': {'priority': '1', 'bind_dn': 'invalid\x00dn'},
+            '192.0.2.32': {'priority': '1', 'bind_dn': 'cn=Valid User'},
+        }
+
+        with ExitStack() as stack:
+            environment = stack.enter_context(mock.patch.object(hostcfgd.jinja2, 'Environment'))
+            generated = stack.enter_context(mock.patch.object(hostcfgd, 'generate_file_from_template'))
+            stack.enter_context(mock.patch.object(hostcfgd, 'open', mock.mock_open(), create=True))
+            stack.enter_context(mock.patch.object(hostcfgd.os.path, 'isfile', return_value=False))
+            stack.enter_context(mock.patch.object(hostcfgd.os.path, 'exists', return_value=True))
+            stack.enter_context(mock.patch.object(hostcfgd.os, 'chmod'))
+            stack.enter_context(mock.patch.object(hostcfgd.os, 'rename'))
+            stack.enter_context(mock.patch.object(hostcfgd.subprocess, 'check_call'))
+            stack.enter_context(mock.patch.object(aaa, 'modify_single_file'))
+            stack.enter_context(mock.patch.object(aaa, 'notify_audisp_tacplus_reload_config'))
+            stack.enter_context(mock.patch.object(aaa, 'get_interface_ip', return_value=''))
+
+            aaa.modify_conf_file()
+
+        render_calls = environment.return_value.get_template.return_value.render.call_args_list
+        rendered = [server['ip'] for entry in render_calls
+                    for server in entry[1].get('servers', [])]
+        self.assertIn('192.0.2.12', rendered)
+        self.assertIn('192.0.2.22', rendered)
+        self.assertNotIn('192.0.2.11', rendered)
+        self.assertNotIn('192.0.2.21', rendered)
+        self.assertNotIn('192.0.2.23', rendered)
+        self.assertTrue(all(entry[1].get('src_ip') is None for entry in render_calls))
+
+        ldap_servers = generated.call_args_list[0][0][3]['servers']
+        self.assertEqual([server['ip'] for server in ldap_servers], ['192.0.2.32'])
+
+
+class TestNtpCfgd(TestCase):
     """
         Test hostcfd daemon - NtpCfgd
     """
     def setUp(self):
+        MockConfigDb.CONFIG_DB = {}
         MockConfigDb.CONFIG_DB['NTP'] = {
             'global': {'vrf': 'mgmt', 'src_intf': 'eth0'}
         }
@@ -44,52 +119,89 @@ class TesNtpCfgd(TestCase):
     def tearDown(self):
         MockConfigDb.CONFIG_DB = {}
 
+    def test_ntp_load(self):
+        with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
+            mocked_subprocess.run.return_value = \
+                    CompletedProcess(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], 0,
+                                     stdout='c9ed0944553681d698f4a35fa3abce54a56ee2826a930012bccac  chrony.conf')
+            mocked_subprocess.check_call.return_value = 0
+
+            ntpcfgd = hostcfgd.NtpCfg()
+            ntpcfgd.load(MockConfigDb.CONFIG_DB['NTP']['global'],
+                         MockConfigDb.CONFIG_DB['NTP_SERVER'],
+                         MockConfigDb.CONFIG_DB['NTP_KEY'])
+            mocked_subprocess.run.assert_has_calls([
+                call(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], stdout=mocked_subprocess.PIPE, check=False)
+            ])
+            mocked_subprocess.check_call.assert_has_calls([
+                call(['/usr/bin/chrony-config.sh'])
+            ])
+            assert call(['systemctl', 'restart', 'chrony'], True, True) not in mocked_subprocess.check_call.mock_calls
+
+    def test_ntp_load_with_diff(self):
+        with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
+            mocked_subprocess.run.side_effect = [
+                    CompletedProcess(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], 0,
+                                     stdout='c9ed0944553681d698f4a35fa3abce54a56ee2826a930012bccac  chrony.conf'),
+                    CompletedProcess(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], 0,
+                                     stdout='d396efe1804e806b402e6273f13212f72026fc609e59f68b2288b  chrony.conf'),
+                    ]
+            mocked_subprocess.check_call.return_value = 0
+
+            ntpcfgd = hostcfgd.NtpCfg()
+            ntpcfgd.load(MockConfigDb.CONFIG_DB['NTP']['global'],
+                         MockConfigDb.CONFIG_DB['NTP_SERVER'],
+                         MockConfigDb.CONFIG_DB['NTP_KEY'])
+            mocked_subprocess.run.assert_has_calls([
+                call(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], stdout=mocked_subprocess.PIPE, check=False)
+            ])
+            mocked_subprocess.check_call.assert_has_calls([
+                call(['/usr/bin/chrony-config.sh']),
+                call(['systemctl', 'reset-failed', 'chrony']),
+                call(['systemctl', 'restart', 'chrony'])
+            ])
+
     def test_ntp_update_ntp_keys(self):
         with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
-            popen_mock = mock.Mock()
-            attrs = {'communicate.return_value': ('output', 'error')}
-            popen_mock.configure_mock(**attrs)
-            mocked_subprocess.Popen.return_value = popen_mock
+            mocked_subprocess.check_call.return_value = 0
 
             ntpcfgd = hostcfgd.NtpCfg()
             ntpcfgd.ntp_global_update(
                 'global', MockConfigDb.CONFIG_DB['NTP']['global'])
             mocked_subprocess.check_call.assert_has_calls([
+                call(['systemctl', 'reset-failed', 'chrony']),
                 call(['systemctl', 'restart', 'chrony'])
             ])
 
             mocked_subprocess.check_call.reset_mock()
             ntpcfgd.ntp_srv_key_update({}, MockConfigDb.CONFIG_DB['NTP_KEY'])
             mocked_subprocess.check_call.assert_has_calls([
+                call(['systemctl', 'reset-failed', 'chrony']),
                 call(['systemctl', 'restart', 'chrony'])
             ])
 
     def test_ntp_global_update_ntp_servers(self):
         with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
-            popen_mock = mock.Mock()
-            attrs = {'communicate.return_value': ('output', 'error')}
-            popen_mock.configure_mock(**attrs)
-            mocked_subprocess.Popen.return_value = popen_mock
+            mocked_subprocess.check_call.return_value = 0
 
             ntpcfgd = hostcfgd.NtpCfg()
             ntpcfgd.ntp_global_update(
                 'global', MockConfigDb.CONFIG_DB['NTP']['global'])
             mocked_subprocess.check_call.assert_has_calls([
+                call(['systemctl', 'reset-failed', 'chrony']),
                 call(['systemctl', 'restart', 'chrony'])
             ])
 
             mocked_subprocess.check_call.reset_mock()
             ntpcfgd.ntp_srv_key_update({'0.debian.pool.ntp.org': {}}, {})
             mocked_subprocess.check_call.assert_has_calls([
+                call(['systemctl', 'reset-failed', 'chrony']),
                 call(['systemctl', 'restart', 'chrony'])
             ])
 
     def test_ntp_is_caching_config(self):
         with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
-            popen_mock = mock.Mock()
-            attrs = {'communicate.return_value': ('output', 'error')}
-            popen_mock.configure_mock(**attrs)
-            mocked_subprocess.Popen.return_value = popen_mock
+            mocked_subprocess.check_call.return_value = 0
 
             ntpcfgd = hostcfgd.NtpCfg()
             ntpcfgd.cache['global'] = MockConfigDb.CONFIG_DB['NTP']['global']
@@ -105,10 +217,7 @@ class TesNtpCfgd(TestCase):
 
     def test_loopback_update(self):
         with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
-            popen_mock = mock.Mock()
-            attrs = {'communicate.return_value': ('output', 'error')}
-            popen_mock.configure_mock(**attrs)
-            mocked_subprocess.Popen.return_value = popen_mock
+            mocked_subprocess.check_call.return_value = 0
 
             ntpcfgd = hostcfgd.NtpCfg()
             ntpcfgd.cache['global'] = MockConfigDb.CONFIG_DB['NTP']['global']
@@ -116,6 +225,7 @@ class TesNtpCfgd(TestCase):
 
             ntpcfgd.handle_ntp_source_intf_chg('eth0')
             mocked_subprocess.check_call.assert_has_calls([
+                call(['systemctl', 'reset-failed', 'chrony']),
                 call(['systemctl', 'restart', 'chrony'])
             ])
 
@@ -174,6 +284,16 @@ class TestHostcfgdDaemon(TestCase):
     def tearDown(self):
         MockConfigDb.CONFIG_DB = {}
         self.get_dev_meta.stop()
+
+    def test_config_db_connection_uses_unix_socket(self):
+        with mock.patch.object(hostcfgd, 'ConfigDBConnector') as config_db_connector, \
+                mock.patch.object(hostcfgd.swsscommon, 'RestartWaiter') as restart_waiter:
+            restart_waiter.isAdvancedBootInProgress.return_value = False
+            hostcfgd.HostConfigDaemon()
+
+        config_db_connector.assert_called_once_with(use_unix_socket_path=True)
+        config_db_connector.return_value.connect.assert_called_once_with(
+            wait_for_init=True, retry_on=True)
 
     def test_loopback_events(self):
         MockConfigDb.set_config_db(HOSTCFG_DAEMON_CFG_DB)
@@ -351,6 +471,27 @@ class TestHostcfgdDaemon(TestCase):
                 ]
                 mocked_syslog.syslog.assert_has_calls(expected)
 
+    def test_device_metadata_bmc_entry_does_not_trigger_hostname_update(self):
+        """
+        DEVICE_METADATA may include a 'bmc' row on BMC-capable systems. Those
+        updates must be ignored by device_metadata_handler so hostname_update
+        is not run with BMC-only fields (which lack hostname).
+        """
+        daemon = hostcfgd.HostConfigDaemon()
+        bmc_data = {
+            'bmc_addr': '169.254.100.1',
+            'bmc_if_addr': '169.254.100.2',
+            'bmc_if_name': 'usb0',
+            'bmc_net_mask': '255.255.255.252',
+        }
+        with mock.patch.object(daemon.devmetacfg, 'hostname_update') as mock_hostname_update:
+            with mock.patch.object(daemon.devmetacfg, 'timezone_update') as mock_tz_update:
+                with mock.patch.object(daemon.devmetacfg, 'rsyslog_config') as mock_rsyslog:
+                    daemon.device_metadata_handler('bmc', 'SET', bmc_data)
+                    mock_hostname_update.assert_not_called()
+                    mock_tz_update.assert_not_called()
+                    mock_rsyslog.assert_not_called()
+
     def test_mgmtiface_event(self):
         """
         Test handling mgmt events.
@@ -440,6 +581,79 @@ class TestHostcfgdDaemon(TestCase):
             except TimeoutError:
                 pass
             mocked_run_cmd.assert_has_calls([call(['systemctl', 'restart', 'resolv-config'], True, False)])
+
+class TestRunCmd:
+    """Tests for the run_cmd family error handling.
+
+    Regression for the case where the executed command's binary is missing:
+    subprocess raises FileNotFoundError (no .cmd/.returncode/.output attrs),
+    and the error-logging path must not itself raise AttributeError. When
+    raise_exception=True the original exception must propagate unchanged.
+    """
+
+    @staticmethod
+    def _last_msg(mock_syslog):
+        # syslog.syslog(level, msg) -> return the formatted msg of the last call
+        assert mock_syslog.called
+        args = mock_syslog.call_args.args
+        return args[1] if len(args) > 1 else args[0]
+
+    @mock.patch('hostcfgd.syslog.syslog')
+    def test_run_cmd_missing_binary_does_not_raise(self, mock_syslog):
+        exc = FileNotFoundError(2, 'No such file or directory', 'systemctl')
+        with mock.patch('hostcfgd.subprocess.check_call', side_effect=exc):
+            # Should swallow the error (raise_exception defaults to False) and
+            # must not blow up on err.cmd/err.returncode in the logging path.
+            hostcfgd.run_cmd(['systemctl', 'restart', 'resolv-config'])
+        # The logged message carries the command and the real error reason.
+        msg = self._last_msg(mock_syslog)
+        assert "['systemctl', 'restart', 'resolv-config']" in msg
+        assert 'systemctl' in msg
+
+    @mock.patch('hostcfgd.syslog.syslog')
+    def test_run_cmd_missing_binary_reraises_original(self, mock_syslog):
+        with mock.patch('hostcfgd.subprocess.check_call',
+                        side_effect=FileNotFoundError(2, 'No such file or directory', 'systemctl')):
+            with pytest.raises(FileNotFoundError):
+                hostcfgd.run_cmd(['systemctl', 'restart', 'resolv-config'],
+                                 log_err=True, raise_exception=True)
+
+    @mock.patch('hostcfgd.syslog.syslog')
+    def test_run_cmd_called_process_error_still_logged(self, mock_syslog):
+        err = CalledProcessError(returncode=1, cmd=['false'], output='boom')
+        with mock.patch('hostcfgd.subprocess.check_call', side_effect=err):
+            hostcfgd.run_cmd(['false'])
+        # Assert directly on the formatted syslog message (stable/precise).
+        msg = self._last_msg(mock_syslog)
+        assert "['false']" in msg
+        assert 'return code - 1' in msg
+        assert 'boom' in msg
+
+    @mock.patch('hostcfgd.syslog.syslog')
+    def test_run_cmd_pipe_missing_binary_does_not_raise(self, mock_syslog):
+        exc = FileNotFoundError(2, 'No such file or directory', 'grep')
+        with mock.patch('hostcfgd.check_output_pipe', side_effect=exc):
+            hostcfgd.run_cmd_pipe(['cat', '/x'], ['grep', 'y'], ['wc', '-l'])
+        msg = self._last_msg(mock_syslog)
+        assert 'grep' in msg
+
+    @mock.patch('hostcfgd.syslog.syslog')
+    def test_run_cmd_pipe_missing_binary_reraises_original(self, mock_syslog):
+        with mock.patch('hostcfgd.check_output_pipe',
+                        side_effect=FileNotFoundError(2, 'No such file or directory', 'grep')):
+            with pytest.raises(FileNotFoundError):
+                hostcfgd.run_cmd_pipe(['cat', '/x'], ['grep', 'y'], ['wc', '-l'],
+                                      log_err=True, raise_exception=True)
+
+    @mock.patch('hostcfgd.syslog.syslog')
+    def test_run_cmd_output_missing_binary_does_not_raise(self, mock_syslog):
+        exc = FileNotFoundError(2, 'No such file or directory', 'ip')
+        with mock.patch('hostcfgd.subprocess.run', side_effect=exc):
+            out = hostcfgd.run_cmd_output(['ip', 'addr'])
+        assert out == ''
+        msg = self._last_msg(mock_syslog)
+        assert 'ip' in msg
+
 
 class TestDnsHandler:
 
@@ -544,9 +758,11 @@ class TestMemoryStatisticsCfgd(TestCase):
             mock_apply.assert_not_called()
 
     # Group 3: Daemon Management Tests
+    @mock.patch('hostcfgd.time.sleep')
+    @mock.patch('hostcfgd.psutil.Process')
     @mock.patch('hostcfgd.subprocess.Popen')
     @mock.patch('hostcfgd.os.kill')
-    def test_restart_memory_statistics_success(self, mock_kill, mock_popen):
+    def test_restart_memory_statistics_success(self, mock_kill, mock_popen, mock_process, mock_sleep):
         """
         Test successful restart of the memory statistics daemon.
         Verifies proper shutdown of existing process and startup of new process.
@@ -554,18 +770,25 @@ class TestMemoryStatisticsCfgd(TestCase):
         with mock.patch('hostcfgd.syslog.syslog'):
             with mock.patch.object(self.mem_stat_cfg, 'get_memory_statistics_pid', return_value=123):
                 self.mem_stat_cfg.restart_memory_statistics()
-                mock_kill.assert_called_with(123, signal.SIGTERM)
-                mock_popen.assert_called_once()
+                mock_kill.assert_called_once_with(123, signal.SIGTERM)
+                mock_process.assert_called_once_with(123)
+                mock_process.return_value.wait.assert_called_once_with(timeout=10)
+                mock_sleep.assert_called_once_with(1)
+                mock_popen.assert_called_once_with([self.mem_stat_cfg.DAEMON_EXEC_PATH])
 
+    @mock.patch('hostcfgd.time.sleep')
     @mock.patch('hostcfgd.subprocess.Popen')
-    def test_restart_memory_statistics_failure(self, mock_popen):
+    def test_restart_memory_statistics_failure(self, mock_popen, mock_sleep):
         """
         Test failed restart of memory statistics daemon.
         Ensures proper error handling when daemon fails to start.
         """
         mock_popen.side_effect = Exception("Failed to start")
-        with mock.patch('hostcfgd.syslog.syslog') as mock_syslog:
+        with mock.patch('hostcfgd.syslog.syslog') as mock_syslog, \
+             mock.patch.object(self.mem_stat_cfg, 'get_memory_statistics_pid', return_value=None):
             self.mem_stat_cfg.restart_memory_statistics()
+            mock_sleep.assert_called_once_with(1)
+            mock_popen.assert_called_once_with([self.mem_stat_cfg.DAEMON_EXEC_PATH])
             mock_syslog.assert_any_call(mock.ANY, "MemoryStatisticsCfg: Failed to start MemoryStatisticsDaemon: Failed to start")
 
     # Group 4: PID Management Tests

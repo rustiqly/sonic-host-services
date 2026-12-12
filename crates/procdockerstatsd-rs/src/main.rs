@@ -15,7 +15,7 @@ use std::ffi::CString;
 use serde::Deserialize;
 
 const UPDATE_INTERVAL: u64 = 120; // 2 minutes
-const INVALID_CONTAINER_NAME: &str = "—-"; // invalid container name returned by docker stats command
+const INVALID_CONTAINER_NAME: &str = "--"; // invalid container name returned by docker stats command
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -43,6 +43,10 @@ struct ProcDockerStats {
     process_cache: HashMap<u32, std::time::Instant>,
 }
 
+fn create_state_db_connector() -> Result<SonicV2Connector, Box<dyn std::error::Error>> {
+    Ok(SonicV2Connector::new(true, None)?)
+}
+
 fn run_command(cmd: &[&str]) -> Option<String> {
     let output = Command::new(cmd[0]).args(&cmd[1..]).output().ok()?;
     if output.status.success() {
@@ -50,6 +54,17 @@ fn run_command(cmd: &[&str]) -> Option<String> {
     } else {
         error!("Error running command: {:?}", cmd);
         None
+    }
+}
+
+/// Whether the command succeeds and its output contains `needle` (lowercase), ignoring case.
+/// Unlike run_command, a failure is not logged: callers use it to probe for optional support.
+fn command_output_contains(program: &str, args: &[&str], needle: &str) -> bool {
+    match Command::new(program).args(args).output() {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).to_lowercase().contains(needle)
+        }
+        _ => false,
     }
 }
 
@@ -106,7 +121,7 @@ fn parse_docker_json_output(json_output: &str) -> HashMap<String, HashMap<String
 
         if stats.name.is_empty() || stats.name == INVALID_CONTAINER_NAME {
             // If a container stops suddenly after we send the docker stats command,
-            // it might return with a container name "—-". We should ignore such output.
+            // it might return with a container name "--". We should ignore such output.
             warn!("Skipping docker stats JSON for container {} with output: {}", stats.id, line);
             continue;
         }
@@ -154,12 +169,12 @@ fn parse_docker_json_output(json_output: &str) -> HashMap<String, HashMap<String
 
 impl ProcDockerStats {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let state_db = SonicV2Connector::new(false, None)?;
+        let state_db = create_state_db_connector()?;
         state_db.connect("STATE_DB", true)?;
 
         Ok(ProcDockerStats {
             state_db,
-            system: System::new_all(),
+            system: System::new_all()?,
             process_cache: HashMap::new(),
         })
     }
@@ -295,24 +310,10 @@ impl ProcDockerStats {
         let kernel_cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let enforced = kernel_cmdline.contains("sonic_fips=1") || kernel_cmdline.contains("fips=1");
 
-        // Check FIPS runtime status - simplified to match Python logic: not any(exitcode)
-        let enabled = {
-            match Command::new("openssl")
-                .args(&["engine", "-vv"])
-                .output()
-            {
-                Ok(output) => {
-                    if output.status.success() {
-                        // Search for "symcryp" case-insensitive in the output
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        stdout.to_lowercase().contains("symcryp")
-                    } else {
-                        false
-                    }
-                }
-                Err(_) => false,
-            }
-        };
+        // Check FIPS runtime status: OpenSSL has loaded the SymCrypt provider (OpenSSL 3) or, failing that,
+        // the SymCrypt engine (OpenSSL 1.1.1 has no providers)
+        let enabled = command_output_contains("openssl", &["list", "-providers"], "symcryptprovider")
+            || command_output_contains("openssl", &["engine", "-vv"], "symcryp");
 
         let key = "FIPS_STATS|state";
         let mut stats = HashMap::new();
@@ -386,4 +387,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut daemon = ProcDockerStats::new()?;
     daemon.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Invalid container line: NAME "--", other fields "--" or "0", no ID (empty).
+    /// Matches real docker stats output that leads to "Failed to parse memory usage" when not skipped.
+    const INVALID_LINE: &str = r#"{"ID":"","Name":"--","CPUPerc":"--","MemPerc":"--","MemUsage":"--","NetIO":"--","BlockIO":"--","PIDs":"--"}"#;
+
+    /// Valid container line with proper MemUsage/NetIO/BlockIO format.
+    const VALID_LINE: &str = r#"{"ID":"abc123","Name":"valid-container","CPUPerc":"0.5%","MemPerc":"1.2%","MemUsage":"100MiB / 2GiB","NetIO":"1kB / 2kB","BlockIO":"3MB / 4MB","PIDs":"10"}"#;
+
+    #[test]
+    fn test_parse_docker_json_skips_invalid_container_name() {
+        let result = parse_docker_json_output(INVALID_LINE);
+        assert!(result.is_empty(), "lines with NAME \"--\" (invalid container) should be skipped");
+    }
+
+    #[test]
+    fn test_parse_docker_json_includes_valid_container() {
+        let result = parse_docker_json_output(VALID_LINE);
+        assert_eq!(result.len(), 1);
+        assert!(result.contains_key("DOCKER_STATS|abc123"));
+        assert_eq!(result["DOCKER_STATS|abc123"].get("NAME").map(String::as_str), Some("valid-container"));
+    }
+
+    #[test]
+    fn test_command_output_contains() {
+        // `openssl list -providers` on a FIPS image prints the provider name in lowercase
+        assert!(command_output_contains("echo", &["  symcryptprovider"], "symcryptprovider"));
+        // `openssl engine -vv` prints "(symcrypt) SCOSSL (SymCrypt engine for OpenSSL)"
+        assert!(command_output_contains("echo", &["(symcrypt) SCOSSL (SymCrypt engine for OpenSSL)"], "symcryp"));
+        assert!(!command_output_contains("echo", &["  default"], "symcryptprovider"));
+        // A failing or missing command counts as not found
+        assert!(!command_output_contains("sh", &["-c", "echo symcryptprovider; exit 1"], "symcryptprovider"));
+        assert!(!command_output_contains("/nonexistent/openssl", &["list", "-providers"], "symcryptprovider"));
+    }
+
+    #[test]
+    fn test_state_db_connector_uses_unix_socket() {
+        let state_db = create_state_db_connector().expect("create STATE_DB connector");
+        assert!(state_db.use_unix_socket_path());
+        assert_eq!(state_db.netns(), "");
+    }
 }

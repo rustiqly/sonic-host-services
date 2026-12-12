@@ -46,18 +46,18 @@ setup(
         'scripts/procdockerstatsd',
         'scripts/determine-reboot-cause',
         'scripts/process-reboot-cause',
-        'scripts/check_platform.py',
-        'scripts/wait-for-sonic-core.sh',
         'scripts/gnoi_shutdown_daemon.py',
+        'scripts/switch_platform_init.py',
         'scripts/sonic-host-server',
-        'scripts/ldap.py'
+        'scripts/ldap.py',
+        'scripts/console-monitor'
     ],
     install_requires = [
         'dbus-python',
         'systemd-python',
         'Jinja2>=2.10',
         'PyGObject',
-        'pycairo==1.26.1',
+        'pycairo==1.29.2',
         'psutil'
     ] + sonic_dependencies,
     setup_requires = [

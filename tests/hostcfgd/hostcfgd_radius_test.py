@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import copy
 import filecmp
 import shutil
 import os
@@ -10,6 +11,7 @@ from parameterized import parameterized
 from unittest import TestCase, mock
 from tests.hostcfgd.test_radius_vectors import HOSTCFGD_TEST_RADIUS_VECTOR
 from tests.common.mock_configdb import MockConfigDb, MockDBConnector
+from tests.common.mock_restart_waiter import MockRestartWaiter
 from sonic_py_common.general import getstatusoutput_noshell
 
 
@@ -33,6 +35,8 @@ sys.modules['hostcfgd'] = hostcfgd
 hostcfgd.ConfigDBConnector = MockConfigDb
 hostcfgd.DBConnector = MockDBConnector
 hostcfgd.Table = mock.Mock()
+hostcfgd.swsscommon.RestartWaiter = MockRestartWaiter
+
 
 class TestHostcfgdRADIUS(TestCase):
     """
@@ -41,6 +45,121 @@ class TestHostcfgdRADIUS(TestCase):
     def run_diff(self, file1, file2):
         _, output = getstatusoutput_noshell(['diff', '-ur', file1, file2])
         return output
+
+    @parameterized.expand([
+        ('global_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {'src_intf': 'Ethernet0'},
+         [{}, {}], True),
+        ('server_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {},
+         [{'src_intf': 'Ethernet0'}, {'src_intf': 'Ethernet4'}], True),
+        ('unrelated_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet8', '192.0.2.1/24'), {'src_intf': 'Ethernet0'},
+         [{'src_intf': 'Ethernet4'}, {}], False),
+        ('no_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {}, [{}, {}], False),
+        ('empty_servers', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {}, [], False),
+        ('default_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [{}, {}], True),
+        ('mixed_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [{'nas_ip': '192.0.2.10'}, {}], True),
+        ('global_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {'nas_ip': '192.0.2.10'}, [{}, {}], False),
+        ('server_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [{'nas_ip': '192.0.2.10'},
+                      {'nas_ip': '192.0.2.11'}], False),
+        ('empty_nas_servers', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [], False),
+    ])
+    def test_radius_interface_logs_exclude_secrets(
+            self, _, handler, key, global_options, server_options, should_update):
+        aaa = hostcfgd.AaaCfg(None)
+        aaa.radius_global = dict(global_options, passkey='synthetic-global-secret')
+        aaa.radius_servers = {
+            '192.0.2.{}'.format(index + 20): dict(
+                options, passkey='synthetic-server-secret-{}'.format(index))
+            for index, options in enumerate(server_options)
+        }
+        original_global = copy.deepcopy(aaa.radius_global)
+        original_servers = copy.deepcopy(aaa.radius_servers)
+        secrets = [aaa.radius_global['passkey']] + [
+            server['passkey'] for server in aaa.radius_servers.values()
+        ]
+
+        with mock.patch.object(aaa, 'modify_conf_file') as modify_conf, \
+                mock.patch.object(hostcfgd.syslog, 'syslog') as log:
+            getattr(aaa, handler)(key)
+
+        if should_update:
+            modify_conf.assert_called_once_with()
+            log.assert_called_once()
+            self.assertEqual(log.call_args[0][0], hostcfgd.syslog.LOG_INFO)
+            self.assertIn(str(key), log.call_args[0][1])
+        else:
+            modify_conf.assert_not_called()
+            log.assert_not_called()
+        for entry in log.call_args_list:
+            for secret in secrets:
+                self.assertNotIn(secret, str(entry))
+        self.assertEqual(aaa.radius_global, original_global)
+        self.assertEqual(aaa.radius_servers, original_servers)
+
+    @parameterized.expand([
+        ('ipv4', {'ip': '192.0.2.1', 'auth_port': '1812'}, True),
+        ('ipv6', {'ip': '2001:db8::1', 'auth_port': '1812'}, True),
+        ('scoped_ipv6', {'ip': 'fe80::1%Ethernet0', 'auth_port': '1812'}, True),
+        ('hostname', {'ip': 'radius.example.com', 'auth_port': '1812'}, True),
+        ('hostname_with_numeric_label',
+         {'ip': '123.radius.example.com', 'auth_port': '1812'}, True),
+        ('noncanonical_ipv4_two_part',
+         {'ip': '192.0.513', 'auth_port': '1812'}, False),
+        ('noncanonical_ipv4_integer',
+         {'ip': '3221225985', 'auth_port': '1812'}, False),
+        ('invalid_host', {'ip': 'invalid_host', 'auth_port': '1812'}, False),
+        ('invalid_port', {'ip': '192.0.2.1', 'auth_port': 'invalid'}, False),
+        ('port_with_newline', {'ip': '192.0.2.1', 'auth_port': '1812\n'}, False),
+        ('scope_with_newline', {'ip': 'fe80::1%Ethernet0\n', 'auth_port': '1812'}, False),
+        ('port_too_low', {'ip': '192.0.2.1', 'auth_port': '0'}, False),
+        ('port_too_high', {'ip': '192.0.2.1', 'auth_port': '65536'}, False),
+    ])
+    def test_radius_server_entry_valid(self, _, server, expected):
+        with mock.patch.object(hostcfgd.syslog, 'syslog'):
+            self.assertEqual(hostcfgd.radius_server_entry_valid(server), expected)
+
+    def test_radius_server_port_is_normalized(self):
+        server = {'ip': '192.0.2.1', 'auth_port': '01812'}
+        self.assertTrue(hostcfgd.radius_server_entry_valid(server))
+        self.assertEqual(server['auth_port'], '1812')
+
+    def test_radius_hostname_is_rendered_in_pam_config(self):
+        server = {
+            'ip': 'radius.example.com',
+            'auth_port': '1812',
+            'auth_type': 'pap',
+            'retransmit': '3',
+            'timeout': '5',
+            'passkey': 'shared-secret',
+            'skip_msg_auth': False,
+        }
+        self.assertTrue(hostcfgd.radius_server_entry_valid(server))
+
+        env = hostcfgd.jinja2.Environment(loader=hostcfgd.jinja2.FileSystemLoader('/'))
+        env.filters['sub'] = hostcfgd.sub
+        common_auth = env.get_template(
+            os.path.abspath(templates_path + '/common-auth-sonic.j2')
+        ).render(
+            debug=False,
+            trace=False,
+            auth={'login': 'radius,local'},
+            servers=[server],
+        )
+        server_config = env.get_template(
+            os.path.abspath(templates_path + '/pam_radius_auth.conf.j2')
+        ).render(server=server)
+
+        self.assertIn('/radius.example.com_1812.conf', common_auth)
+        self.assertIn('[radius.example.com]:1812', server_config)
 
 
     @parameterized.expand(HOSTCFGD_TEST_RADIUS_VECTOR)
